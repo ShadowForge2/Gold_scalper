@@ -106,7 +106,6 @@ class Bot:
                         min_h1_bars=int(getattr(cfg, "PULL_MIN_H1_BARS", 30)),
                         daily_target_r=float(pp.get("daily_target_r", 0.0)),
                         daily_max_loss_r=float(pp.get("daily_max_loss_r", 0.0)),
-                        giveback_cap=float(pp.get("giveback_cap", getattr(cfg, "PULL_GIVEBACK_CAP", 0.30))),
                         pump_atr=float(pp.get("pump_atr", getattr(cfg, "PULL_PUMP_ATR", 0.5))),
                         bigalign_enabled=bool(pp.get("bigalign_enabled", False)),
                         bigalign_mult=float(pp.get("bigalign_mult", 1.0)),
@@ -421,7 +420,6 @@ class Bot:
             max_hold_bars=int(pp.get("max_hold", getattr(cfg, "SCANNER_MAX_HOLD", 12))),
             round_trip_price=round_trip,
             min_h1_bars=int(getattr(cfg, "PULL_MIN_H1_BARS", 30)),
-            giveback_cap=float(pp.get("giveback_cap", getattr(cfg, "PULL_GIVEBACK_CAP", 0.30))),
             pump_atr=float(pp.get("pump_atr", getattr(cfg, "PULL_PUMP_ATR", 0.5))),
             bigalign_enabled=bool(pp.get("bigalign_enabled", False)),
             bigalign_mult=float(pp.get("bigalign_mult", 1.0)),
@@ -765,7 +763,7 @@ class Bot:
                         sl = broker_sl if broker_sl > 0 else entry_price + sl_dist
                         tp = broker_tp if broker_tp > 0 else entry_price - tp_dist
                     # Every recovered position is a pull trade — the pull engine
-                    # owns its exit path (trailing giveback / max hold / daily guards).
+                    # owns its exit path (pump / trail / signal-flip / daily guards).
                     pull_owns_rec = (bool(getattr(cfg, "PULL_ENGINE_ENABLED", {}).get(sym, False))
                                      or sym in self._scanner_pull_syms)
                     self._symbol_signals[sym] = {
@@ -797,7 +795,7 @@ class Bot:
             else:
                 # Signal still present but the position vanished long enough to
                 # drop _symbol_pull_entry: re-arm the pull engine so the exit
-                # circuit (trail / max hold) resumes instead of leaving the
+                # circuit (trail / signal-flip) resumes instead of leaving the
                 # recovered trade permanently unmanaged.
                 if (not self._symbol_pull_entry.get(sym, False)
                         and (bool(getattr(cfg, "PULL_ENGINE_ENABLED", {}).get(sym, False))
@@ -1371,7 +1369,7 @@ class Bot:
             return
 
         # Position is visible again — the transient snapshot gap is over; from
-        # here the exit circuit (trail / max hold) resumes normally.
+        # here the exit circuit (trail / signal-flip) resumes normally.
         self._symbol_pos_missing_since[sym] = None
 
         acct = self.client.get_account_info()
@@ -1409,10 +1407,11 @@ class Bot:
         pos_signal = self._symbol_signals.get(sym)
         minutes_held = (time.time() - event_start) / 60.0 if event_start else 0.0
 
-        # ── Pull scalper exit — engine-driven (trailing giveback / max hold) ──
+        # ── Pull scalper exit — engine-driven banker exits ──
         # No timeout, no event loss. The engine emits a pending exit action on a
-        # completed M5 bar; we close at market and confirm_exit() so it can
-        # re-arm the next pullback pattern from the exit price.
+        # completed M5 bar (pump_tip / trail / signal_flip); we close at market
+        # and confirm_exit() so it can reverse on a flip or re-arm the next
+        # pullback pattern from the exit price.
         if self._symbol_pull_entry.get(sym, False):
             eng = self._symbol_pull_engine.get(sym)
             if eng is None:
@@ -1638,7 +1637,7 @@ class Bot:
             self._symbol_states[sym] = self.STATES["WAITING_FOR_FUNDS"]
             return
 
-        risk_pct = getattr(cfg, "RISK_PCT", 0.04)
+        risk_pct = getattr(cfg, "RISK_PCT", 0.05)
         risk_amount = balance * risk_pct
         atr_at_entry = signal.get("atr", 0)
         contract_size = fresh_info.get("contract_size", 1) or 1
@@ -1760,7 +1759,7 @@ class Bot:
                 actual_fill = fill_positions[0].get("price_open", current_price)
             if signal.get("signal_type") == "pull":
                 # Pull trade: the engine state machine owns all exits from here
-                # (trailing giveback / max-hold), anchored at the ACTUAL fill.
+                # (pump / trail / signal-flip), anchored at the ACTUAL fill.
                 pull_eng = self._symbol_pull_engine.get(sym)
                 if pull_eng is not None:
                     pull_eng.confirm_entry(actual_fill)

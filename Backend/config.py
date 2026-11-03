@@ -55,10 +55,8 @@ LOT_MULTIPLIER = _env_int("LOT_MULTIPLIER", 2)
 MAX_LOT_MULTIPLIER = _env_float("MAX_LOT_MULTIPLIER", 2.0)
 
 # Fixed fractional risk per trade (matches backtest: lot_value = balance * RISK_PCT)
-# Raised 0.04 -> 0.10 (2025 risk sweep, bigalign gate live): PF 3.0-3.4 stable,
-# max DD ~24.7% -> ~65-73%, account survived 2022-2025 at 15%; 10% is the sweet
-# spot balancing growth (26-146M x/year) vs blow-up margin (18% blew 2 years).
-RISK_PCT = _env_float("RISK_PCT", 0.10)
+# Owner set to 5% of account per opened trade.
+RISK_PCT = _env_float("RISK_PCT", 0.05)
 
 # Minimum balance to start trading
 MIN_BALANCE = _env_float("MIN_BALANCE", 10.0)
@@ -264,14 +262,9 @@ PULL_ENGINE_ENABLED = {
 PULL_M1_HISTORY_BARS = _env_int("PULL_M1_HISTORY_BARS", 8000)
 PULL_REFRESH_SEC = _env_int("PULL_REFRESH_SEC", 15)
 PULL_MIN_H1_BARS = _env_int("PULL_MIN_H1_BARS", 30)  # completed H1 candles before trading
-# Profit lock-in for the PullPrevH1 engine:
-#   GIVEBACK_CAP — a live trade never gives back more than this fraction of the
-#                  peak profit it has touched (tight trailing stop that rises
-#                  with the run; 0.30 = keep at least 70% of the best run).
-#   PUMP_ATR     — a single M5 candle whose favourable body exceeds this many
-#                  H1-ATR is treated as a sudden pump; the trade exits at that
-#                  candle's close to capture the tip instead of waiting to trail.
-PULL_GIVEBACK_CAP = _env_float("PULL_GIVEBACK_CAP", 0.30)
+# PUMP_ATR — a single M5 candle whose favourable body exceeds this many H1-ATR
+# is treated as a sudden pump; the trade exits at that candle's close to capture
+# the tip instead of waiting to trail.
 PULL_PUMP_ATR = _env_float("PULL_PUMP_ATR", 0.5)
 # Continuation re-entry ("buy more"): after a pull trade closes and banks its
 # profit, if the H1 signal is STILL active in that direction and price has moved

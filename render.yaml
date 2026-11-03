@@ -107,8 +107,6 @@ services:
         value: "0.0"
       - key: PULL_DAILY_MAX_LOSS_R_US30
         value: "0.0"
-      - key: PULL_GIVEBACK_CAP
-        value: "0.30"
       - key: PULL_PUMP_ATR
         value: "0.5"
       - key: PULL_CONTINUATION_REENTRY
@@ -124,7 +122,7 @@ services:
       - key: PULL_BIG_ALIGN_US30_MULT
         value: "1.0"
       - key: RISK_PCT
-        value: "0.10"
+        value: "0.05"
       - key: PULL_AUTO_TUNE_ENABLED
         value: "false"
       - key: PULL_AUTO_TUNE_BARS_M5
