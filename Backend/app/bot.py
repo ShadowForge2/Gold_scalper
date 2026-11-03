@@ -101,7 +101,7 @@ class Bot:
                         logger=self.logger,
                         pull_r=float(pp.get("pull_r", 0.30)),
                         trail_r=float(pp.get("trail_r", 0.35)),
-                        max_hold_bars=int(pp.get("max_hold", 24)),
+                        max_hold_bars=int(pp.get("max_hold", 0)),
                         round_trip_price=float(pp.get("round_trip", 0.0)),
                         min_h1_bars=int(getattr(cfg, "PULL_MIN_H1_BARS", 30)),
                         daily_target_r=float(pp.get("daily_target_r", 0.0)),
@@ -110,6 +110,8 @@ class Bot:
                         pump_atr=float(pp.get("pump_atr", getattr(cfg, "PULL_PUMP_ATR", 0.5))),
                         bigalign_enabled=bool(pp.get("bigalign_enabled", False)),
                         bigalign_mult=float(pp.get("bigalign_mult", 1.0)),
+                        continuation_reentry=bool(getattr(cfg, "PULL_CONTINUATION_REENTRY", True)),
+                        reverse_on_flip=bool(getattr(cfg, "PULL_REVERSE_ON_FLIP", True)),
                     )
                     self.logger.info(
                         f"[{sym}] Pull scalper enabled (pull {pull_eng.pull_r}R "
@@ -423,6 +425,8 @@ class Bot:
             pump_atr=float(pp.get("pump_atr", getattr(cfg, "PULL_PUMP_ATR", 0.5))),
             bigalign_enabled=bool(pp.get("bigalign_enabled", False)),
             bigalign_mult=float(pp.get("bigalign_mult", 1.0)),
+            continuation_reentry=bool(getattr(cfg, "PULL_CONTINUATION_REENTRY", True)),
+            reverse_on_flip=bool(getattr(cfg, "PULL_REVERSE_ON_FLIP", True)),
         )
 
     def _ensure_symbol_state(self, sym: str) -> None:

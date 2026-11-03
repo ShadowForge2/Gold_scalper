@@ -241,19 +241,18 @@ FRIDAY_CLOSE_BLOCK_MIN = _env_int("FRIDAY_CLOSE_BLOCK_MIN", 60)
 
 
 # ── Pull-into-H1 scalper (prevh1 / pull / trail) — LIVE execution ────
-# Trades the M5 pullback in the direction of the last COMPLETED H1 candle
-# body, trailing a giveback fraction of the wave, force-closing at a fixed
-# horizon (in M5 bars). This is the ONLY strategy that survived honest
-# backtests with real costs (see _bt_pull_prevh1.py, _tune_pull_prevh1.py).
-# Per-symbol tuned configs (train 2023-24 -> 2025 -> OOS 2026):
-#   US30   pull .30 trail .35 hold 24  PF 1.73 -> 1.83 -> 1.81  (best)
-#   XAUUSD pull .30 trail .15 hold 12  PF 1.22 -> 1.96 -> 1.40
-#   US100  pull .30 trail .50 hold 6   PF 1.38 -> 1.86 -> 1.34
-#   DE40   pull .30 trail .50 hold 24  (no 2026 data)
-#   US500  pull .30 trail .35 hold 24  (marginal after costs)
-#   JP225  pull .30 trail .35 hold 24  (marginal after costs — avoid)
-# Enabled per symbol (ON for the 3 OOS-validated pairs, OFF by default for
-# the rest). Flip PULL_XAUUSD=false etc. to disable a pair.
+# Trades the M5 pullback in the direction of the last COMPLETED H1 candle body.
+# This is the BASE strategy and the only one active (the "bigalign" pattern
+# gate stays OFF). Exit is PROFIT-DRIVEN with NO time kill: ride the trade until
+# it gives back trail_r of the wave it has run, or until a sudden pump candle
+# prints its tip. There is no max_hold timeout — hold and let the market come
+# back in the signal's direction.
+# NOTE 2026-10-12: the old backtest "edge" (PF 1.2-1.8) was a look-ahead
+# artifact — _tune_recovered.build() reindexed H1 to M5 then shift(1), so
+# h1dir/atr/h1body came from the CURRENT forming hour. Under the honest
+# previous-completed-hour context (what the live engine/EA does) the old fixed
+# horizons were break-even-to-losing. The owner re-enabled the base strategy
+# regardless; treat it as a mechanical signal, not a proven profit edge.
 PULL_ENGINE_ENABLED = {
     "XAUUSD": _env_bool("PULL_XAUUSD", True),
     "US100": _env_bool("PULL_US100", True),
@@ -274,6 +273,16 @@ PULL_MIN_H1_BARS = _env_int("PULL_MIN_H1_BARS", 30)  # completed H1 candles befo
 #                  candle's close to capture the tip instead of waiting to trail.
 PULL_GIVEBACK_CAP = _env_float("PULL_GIVEBACK_CAP", 0.30)
 PULL_PUMP_ATR = _env_float("PULL_PUMP_ATR", 0.5)
+# Continuation re-entry ("buy more"): after a pull trade closes and banks its
+# profit, if the H1 signal is STILL active in that direction and price has moved
+# past the closed trade's entry, re-enter immediately instead of waiting for a
+# fresh pullback. Set false to require a fresh pull setup every time.
+PULL_CONTINUATION_REENTRY = _env_bool("PULL_CONTINUATION_REENTRY", True)
+# Flip-and-reverse: when a valid pull setup fires in the OPPOSITE direction and
+# closes the current trade, that same signal immediately opens the opposite
+# side after the close fills (one position at a time, never stacked). The close
+# banks the old trade; the reversal rides the new signal.
+PULL_REVERSE_ON_FLIP = _env_bool("PULL_REVERSE_ON_FLIP", True)
 # Broker-side trailing stop (fixes the live fill-gap bleed). When enabled for a
 # symbol, the bot ratchets a real Capital.com stopLevel on each completed M5 bar
 # via modify_position() so the broker closes AT the engine's intended trail price
@@ -316,7 +325,7 @@ MARGIN_BLOCK_BUFFER = _env_float("MARGIN_BLOCK_BUFFER", 1.05)
 # Per-symbol auto-calibration for the PullPrevH1 engine: any pair without an
 # explicit SYMBOL_PULL_PARAMS entry derives its own pull_r/trail_r/max_hold from
 # its recent M5/H1 structure. Results are cached and refreshed every TTL_SEC.
-PULL_AUTO_TUNE_ENABLED = _env_bool("PULL_AUTO_TUNE_ENABLED", True)
+PULL_AUTO_TUNE_ENABLED = _env_bool("PULL_AUTO_TUNE_ENABLED", False)
 PULL_AUTO_TUNE_BARS_M5 = _env_int("PULL_AUTO_TUNE_BARS_M5", 600)   # ~50h of M5
 PULL_AUTO_TUNE_TTL_SEC = _env_int("PULL_AUTO_TUNE_TTL_SEC", 21600)  # 6h
 # Round-trip cost in price units = spread + 2 x commission (matches the
@@ -329,25 +338,25 @@ PULL_SYMBOL_ROUND_TRIP = {
     "US500": _env_float("PULL_ROUND_TRIP_US500", 0.80),
     "US30": _env_float("PULL_ROUND_TRIP_US30", 2.00),
 }
+# max_hold = 0 means NO time kill: the trade is held until the profit trail or
+# the pump-tip exit fires. Only the profit-based exits close the position.
 PULL_SYMBOL_DEFAULTS = {
-    "XAUUSD": dict(pull_r=0.30, trail_r=0.15, max_hold=12),
-    "US100": dict(pull_r=0.30, trail_r=0.50, max_hold=6),
-    "JP225": dict(pull_r=0.30, trail_r=0.35, max_hold=24),
-    "DE40": dict(pull_r=0.30, trail_r=0.50, max_hold=24),
-    "US500": dict(pull_r=0.30, trail_r=0.35, max_hold=24),
-    "US30": dict(pull_r=0.30, trail_r=0.35, max_hold=24),
+    "XAUUSD": dict(pull_r=0.30, trail_r=0.15, max_hold=0),
+    "US100": dict(pull_r=0.30, trail_r=0.50, max_hold=0),
+    "JP225": dict(pull_r=0.30, trail_r=0.35, max_hold=0),
+    "DE40": dict(pull_r=0.30, trail_r=0.50, max_hold=0),
+    "US500": dict(pull_r=0.30, trail_r=0.35, max_hold=0),
+    "US30": dict(pull_r=0.30, trail_r=0.35, max_hold=0),
 }
 # "Daily profit bot" guards (per symbol, R in entry ATR units, UTC midnight
 # rollover): stop NEW entries once the day's net R reaches the target (lock in
 # the day) or hits the max loss (stop the bleed). 0.0 = guard disabled. An open
 # position is never force-closed by these — only new entries are blocked.
-# PATTERN gate fallback: DEFAULT ON. This is the deployed, backtest-validated
-# iteration (2022-2025 sweep: WR ~50->62%, PF ~1.4-1.7 -> ~3.0-3.7). It is the
-# single most important guard against recreating the $25->$10 bleed, which was
-# caused by the gate silently being OFF in the deployed Render env. Defaults to
-# True so a missing/removed env var cannot silently downgrade to the old
-# unchained strategy. Set PULL_BIG_ALIGN_ENABLED=false ONLY to disable it.
-PULL_BIG_ALIGN_ENABLED = _env_bool("PULL_BIG_ALIGN_ENABLED", True)
+# PATTERN gate ("bigalign"). DISABLED 2026-10-12 per owner request (trade without
+# the H1-body alignment filter). The old "validated" WR/PF numbers for this gate
+# came from the look-ahead backtest and are invalid, so it is not re-enabled by
+# default. Set PULL_BIG_ALIGN_ENABLED=true to turn it back on.
+PULL_BIG_ALIGN_ENABLED = _env_bool("PULL_BIG_ALIGN_ENABLED", False)
 # Pattern-recognition gate for the PullPrevH1 engine ("bigalign"): only take a
 # pull entry when the last completed H1 candle body is large AND aligned with
 # the entry. Backtest-validated (2022-2025, honest fills) to raise WR ~50->62%
@@ -382,7 +391,7 @@ SYMBOL_PULL_PARAMS = {
     sym: {
         "pull_r": _env_float(f"PULL_PULL_R_{sym}", PULL_SYMBOL_DEFAULTS.get(sym, {}).get("pull_r", 0.30)),
         "trail_r": _env_float(f"PULL_TRAIL_R_{sym}", PULL_SYMBOL_DEFAULTS.get(sym, {}).get("trail_r", 0.35)),
-        "max_hold": _env_int(f"PULL_MAX_HOLD_{sym}", PULL_SYMBOL_DEFAULTS.get(sym, {}).get("max_hold", 24)),
+        "max_hold": _env_int(f"PULL_MAX_HOLD_{sym}", PULL_SYMBOL_DEFAULTS.get(sym, {}).get("max_hold", 0)),
         "round_trip": PULL_SYMBOL_ROUND_TRIP.get(sym, 0.0),
         "daily_target_r": PULL_DAILY_TARGET_R.get(sym, 0.0),
         "daily_max_loss_r": PULL_DAILY_MAX_LOSS_R.get(sym, 0.0),

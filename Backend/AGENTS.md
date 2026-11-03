@@ -3,12 +3,12 @@
 ## Project
 Gold scalping bot trading XAUUSD on Capital.com (MT5 removed). Built with Python, deployed on Render.
 
-## Current Strategy (LIVE): Pull-into-H1 Scalper
-- Trades the M5 pullback in the direction of the last COMPLETED H1 candle body, trailing a giveback fraction of the wave, force-closing at a fixed horizon (in M5 bars). Engine: `app/pull_h1_scalper.py` (`PullPrevH1Scalper`), per-symbol tuned configs in `config.py` (`PULL_ENGINE_ENABLED`, `PULL_PULL_R_{SYM}`, `PULL_TRAIL_R_{SYM}`, `PULL_MAX_HOLD_{SYM}`).
-- Only strategy that survived honest backtests (bar-close fills + real costs). Live on US30, XAUUSD, US100; validated OOS 2026 at PF >= 1.3:
-  - US30   pull .30 / trail .35 / hold 24  PF train 1.73 valid 1.83 OOS 1.81
-  - XAUUSD pull .30 / trail .15 / hold 12  PF train 1.22 valid 1.96 OOS 1.40
-  - US100  pull .30 / trail .50 / hold 6   PF train 1.38 valid 1.86 OOS 1.34
+## Current Strategy (LIVE): Pull-into-H1 Scalper — BASE ONLY
+- BASE strategy only: trade the M5 pullback in the direction of the last COMPLETED H1 candle body. The "bigalign" pattern gate is OFF (`PULL_BIG_ALIGN_ENABLED=false`). Engine: `app/pull_h1_scalper.py` (`PullPrevH1Scalper`), configs in `config.py` (`PULL_ENGINE_ENABLED`, `PULL_PULL_R_{SYM}`, `PULL_TRAIL_R_{SYM}`, `PULL_MAX_HOLD_{SYM}`).
+- ACTIVE on XAUUSD, US100, US30 (`PULL_XAUUSD/US100/US30=true`). DE40/JP225/US500 disabled.
+- EXIT is a BANKER with NO time kill — bank as much of the move as possible, never sit through a retracement: (1) `pump_tip` — a single M5 candle body >= `pump_atr` x ATR is a surge that may never return, bank it at that close (ALWAYS kept, even in profit); (2) `signal_flip` — a valid pull setup fires in the OPPOSITE direction (mirrored entry trigger = the closing opportunity) AND then FLIP-REVERSES into that direction as soon as the close fills (`PULL_REVERSE_ON_FLIP=true`); (3) `trail` — the M5 close gives back `trail_r` of the wave, a backstop that banks the remainder. `max_hold = 0` everywhere = the horizon cap is disabled (and the bot.py wall-clock max_hold watchdog is gated off).
+- RE-ENTRY ("buy more"): after a close banks its profit, if the H1 signal is STILL active in the same direction and price has moved past the closed trade's entry, the engine re-enters immediately (`reason=continuation`, `PULL_CONTINUATION_REENTRY=true`) — the previous trade is already closed. Otherwise it waits for a fresh pull setup.
+- CAVEAT: the old fixed-horizon PF numbers (US30 1.73/1.83/1.81, XAUUSD 1.22/1.96/1.40, US100 1.38/1.86/1.34) were a look-ahead artifact (see Session 2026-10-12). Honest PF was break-even-to-losing; the base strategy is now run as a mechanical signal, not a proven edge.
 - The Wave scalper (intra-candle M1 micro-waves) was REMOVED entirely on 2026-08-12. Its PF 4.17 was a legacy "level"-fill artifact; under market fills it is a loser (XAUUSD PF 0.53, −286R). Wave engine, sweep scripts, config, and render.yaml vars are deleted. Backtests: `_bt_pull_prevh1.py`, `_tune_pull_prevh1.py`.
 
 ## Bugs Found & Fixed
@@ -436,3 +436,111 @@ returning 200 without arming; the documented fix is exactly our PUT update path)
 - **First-live-run check**: look for VERIFIED lines, NOT the FAILED warning, on
   US30/US100. If FAILED, the broker is not applying stops — disable the fix
   (or move to live account) before trusting it.
+
+### Session 2026-10-12: Pull-into-H1 STRATEGY KILLED — backtest look-ahead
+
+**Question investigated**: live demo lost steadily and its trades did not
+resemble the (profitable) backtest.
+
+**Root cause — backtest look-ahead, NOT a live bug.**
+`_tune_recovered.build()` (and every script that repeats the pattern:
+`_tune_pull_prevh1_recovered`, `_bt_pull_gates`, `_sweep_*`) built the H1
+context as `atr.reindex(m5, ffill).shift(1)` — the `.shift(1)` lags only ONE
+M5 bar, so `pa`/`h1dir`/`h1body` still came from the **current forming H1
+hour**. The live engine (`pull_h1_scalper._refresh_context`) correctly uses
+`h1[h1.index < current_hour]` = the **previous completed** hour. The MQL5 EA
+mirrors the live engine, so the EA/live bot were right; the backtest was peeking.
+
+**Proof (XAUUSD, Dec 2025 window, `_verify_pull_live_vs_bt.py`)** — replay the
+live engine vs the backtest:
+- both bigalign OFF, old context: bt 44 / live 41 / match 30
+- both bigalign ON,  old context: bt 14 / live 15 / match **4**  (gate filtered
+  a different set because it ran on the wrong H1 candle)
+- both bigalign OFF, honest `prev_h1` context: bt 38 / live 41 / match **38,
+  backtest-only 0** → entries identical trade-for-trade once the peek is removed.
+- Forcing the engine to the current hour made matches *worse* (8 vs 11), ruling
+  out the engine as the divergent side.
+
+**Fix**: `_tune_recovered.build(..., prev_h1=True)` (new default) shifts the H1
+series by one full hour BEFORE reindexing:
+`atr.shift(1).reindex(m5, ffill)`, same for `h1dir`/`h1body`. `prev_h1=False`
+reproduces the old (wrong) numbers.
+
+**Consequence — the edge was the look-ahead.** Honest PF (train/valid/OOS):
+- US30   **0.99 / 0.81 / 0.94**  (was reported 1.73 / 1.83 / 1.81)
+- XAUUSD **0.72 / 0.83 / 1.32**  (was 1.22 / 1.96 / 1.40)
+- US100  **0.80 / 1.02 / 0.84**  (was 1.38 / 1.86 / 1.34)
+
+All break-even-to-losing → the strategy has no real edge; that is why the demo
+bled. `_honest_pf.py` reproduces the table.
+
+**Action — KILLED.** `config.py`: `PULL_ENGINE_ENABLED` all False (env defaults
+flipped) and `PULL_AUTO_TUNE_ENABLED` default False. `render.yaml`: the three
+`PULL_XAUUSD/US100/US30` vars set to `false` (re-enable only if re-validated
+without look-ahead). The MQL5 EA must also be removed from the MT5 chart by
+hand (no local MetaEditor).
+
+**Relevant files**: `_tune_recovered.py` (build fix), `_verify_pull_live_vs_bt.py`
+(engine-vs-backtest harness), `_honest_pf.py` (inflation table), `config.py`,
+`render.yaml`, `app/pull_h1_scalper.py` (verified correct — NOT changed).
+
+### Session 2026-10-12b: Base strategy RE-ENABLED + profit-only exit (no time kill)
+
+Owner decision (overrides the kill above): the BASE pull-into-H1 strategy stays
+active; the "bigalign" pattern gate stays OFF.
+
+- `config.py`: `PULL_ENGINE_ENABLED` `PULL_XAUUSD/PULL_US100/PULL_US30` defaults
+  flipped back to **True** (DE40/JP225/US500 still False). `PULL_BIG_ALIGN_ENABLED`
+  remains False. `PULL_SYMBOL_DEFAULTS[*]["max_hold"]` = **0** (0 disables the
+  horizon cap); `SYMBOL_PULL_PARAMS` fallback max_hold = 0.
+- `render.yaml`: `PULL_XAUUSD/US100/US30` = "true"; `PULL_MAX_HOLD_*` = "0".
+- `app/pull_h1_scalper.py` `_evaluate_exit`: the `max_hold` branch is now guarded
+  by `self.max_hold_bars > 0`, so 0 never fires. Exits — **trail** (give back
+  `trail_r` of the favourable wave), **pump_tip** (single M5 candle body >=
+  `pump_atr` x ATR), and **signal_flip** (see below). Constructor default
+  `max_hold_bars=0`. Docstring updated. The `bot.py` wall-clock
+  `max_hold_watchdog` is already gated by `max_hold_bars > 0`, so it is off too.
+- **Close = mirrored entry ("closing opportunity").** Extracted the entry trigger
+  into `_pull_setup_fires(dirn)` (2-close run + pullback >= pull_r*ATR + turn
+  bar). `_evaluate_entry` uses it with `_h1dir`; `_evaluate_exit` ALSO calls it
+  when `_h1dir == -position` and emits `signal_flip` — so the bot hunts a close
+  with the exact same pattern it uses to open, no arbitrary stop/expectancy rule.
+  After the close the next bar may open the opposite trade through the normal
+  entry path.
+- Owner's exit theory: "focus on the profit it's making, no timeout kill, just
+  wait — the market comes back in the signal's direction"; and for a trade that
+  never profits, "as the bot searches for opportunity to open, it does for close
+  too" → opposite-pull close (chosen over a protective stop or pure hold).
+
+### Session 2026-10-12c: "Banker" exits + continuation re-entry
+
+Owner refinement: the exit must BANK — pump/surge in profit is a one-time
+opportunity and must stay; never stare at a retracement hoping to recover.
+
+- `pump_tip` KEPT and always active (fires regardless of P&L): a single M5 body
+  >= `pump_atr` x ATR is banked at that candle's close. It is checked FIRST in
+  `_evaluate_exit`, before trail/signal_flip.
+- Exit priority: `pump_tip` → `trail` → `signal_flip` → (optional `max_hold`).
+- Continuation re-entry ("buy more"): `confirm_exit` records
+  `_last_closed_dir`/`_last_closed_entry`; on the next flat bar `_evaluate_entry`
+  re-enters with `reason=continuation` when the H1 signal is still in that
+  direction AND price is strictly past the closed entry. A fresh pull setup still
+  takes precedence (`reason=pull`). Config `PULL_CONTINUATION_REENTRY` (default
+  True) + render.yaml. Passed into both engine construction sites in `bot.py`.
+- Rationale: lock profit on the surge/opposition, then roll back in only when
+  the trend proves itself past the old entry — previous trade is already closed.
+- **Flip-and-reverse** (`PULL_REVERSE_ON_FLIP=true`): when `confirm_exit` closes
+  a trade whose pending reason was `signal_flip`, it arms an immediate
+  `reason=reversal` enter in the OPPOSITE direction (same valid signal that
+  closed the trade). The bot closes, then opens the reverse on the next tick
+  (one position at a time, never stacked). Trail/pump_tip closes go flat only.
+  Direction = `BUY` if old_pos < 0 else `SELL`. Gated by `can_trade`.
+
+Smoke-tested (temp scripts): `pump_tip` in profit, `trail`, `signal_flip`,
+500 losing bars at max_hold=0 → no exit, continuation re-entry when price past
+old entry, no continuation when H1 flipped, pull setup taking precedence; long
+`signal_flip` → immediate `SELL` reversal, short `signal_flip` → immediate `BUY`
+reversal, trail close → NO reversal (flat only). `import config` shows enabled
+`[XAUUSD, US100, US30]`, bigalign False, max_hold all 0, continuation True,
+reverse-on-flip True. Compile OK. The actual reversal opens on the next bot tick
+(~15s poll) after the close fills — Capital.com has no atomic reverse order.

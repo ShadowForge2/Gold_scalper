@@ -37,7 +37,7 @@ TRAILS = [0.15, 0.25, 0.35, 0.50]
 HORIZONS = [6, 12, 24]   # M5 bars
 
 
-def build(symbol, start, end):
+def build(symbol, start, end, prev_h1=True):
     m1 = load_m1_data(symbol, start_year=start - 1, end_year=end)
     if m1 is None or len(m1) == 0:
         return None
@@ -52,11 +52,18 @@ def build(symbol, start, end):
     ).dropna()
     c = m5["close"].values
     t = m5.index
-    pa = atr.reindex(m5.index, method="ffill").shift(1).values
-    h1dir = np.sign(h1["close"] - h1["open"]).reindex(m5.index, method="ffill").shift(1).values
-    # Magnitude of the last completed H1 body (same shift/context as h1dir) so
-    # pattern-gates like "bigalign" (large aligned H1 body) can be replicated.
-    h1body = np.abs(h1["close"] - h1["open"]).reindex(m5.index, method="ffill").shift(1).values
+    # Context = the PREVIOUS COMPLETED H1 candle (what the live engine sees:
+    # h1.index < current hour). Shift the H1 series by one full hour BEFORE
+    # reindexing to M5; the old shift(1)-after-reindex leaked the current
+    # forming hour into h1dir/atr/h1body (look-ahead).
+    if prev_h1:
+        pa = atr.shift(1).reindex(m5.index, method="ffill").values
+        h1dir = np.sign(h1["close"] - h1["open"]).shift(1).reindex(m5.index, method="ffill").values
+        h1body = np.abs(h1["close"] - h1["open"]).shift(1).reindex(m5.index, method="ffill").values
+    else:
+        pa = atr.reindex(m5.index, method="ffill").shift(1).values
+        h1dir = np.sign(h1["close"] - h1["open"]).reindex(m5.index, method="ffill").shift(1).values
+        h1body = np.abs(h1["close"] - h1["open"]).reindex(m5.index, method="ffill").shift(1).values
     cost = SYMBOL_COSTS.get(symbol, {"spread": 0.0, "commission": 0.0})
     rtp = cost["spread"] + 2 * cost["commission"]
     cost_r = rtp / pa

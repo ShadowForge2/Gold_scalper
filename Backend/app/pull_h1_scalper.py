@@ -8,9 +8,23 @@ per-symbol state machine so the bot can trade it live:
   ENTRY : on M5, two consecutive closes in the h1dir direction, then a
           pullback >= pull_r * ATR against it, then the next M5 close turns
           back in the h1dir direction  ->  ENTER at that close.
-  EXIT  : trailing giveback — exit at the close of the M5 bar that gives back
-          >= trail_r of the wave from entry (running extreme close); force
-          close after max_hold completed M5 bars.
+  EXIT  : the exit is a BANKER — it banks as much of the move as possible and
+          never sits through a retracement waiting for the market to come back.
+          Three profit-driven exits, no time kill:
+            * pump_tip   — a single M5 candle whose favourable body >= pump_atr
+                           x ATR is a surge that may never return: bank it at
+                           that candle's close (fires whether in profit or not).
+            * signal_flip— a valid pull setup fires in the OPPOSITE direction
+                           (the mirrored entry trigger): the trend opposed us,
+                           so bank now.
+            * trail      — the M5 close gives back >= trail_r of the wave from
+                           entry; a backstop that banks whatever is left.
+          max_hold_bars <= 0 DISABLES the horizon cap entirely (no clock).
+  RE-ENTRY: after a close banks its profit, if the H1 signal is STILL active in
+          the same direction and price has moved past the closed entry, the
+          engine buys again immediately ("buy more", continuation_reentry) —
+          the previous trade is already closed. Otherwise it waits for a fresh
+          pull setup.
 
 Live fill handling (same convention as the wave/momentum engines):
   - The engine emits an ENTER action when a trigger fires on a completed M5
@@ -45,7 +59,7 @@ class PullPrevH1Scalper:
         logger=None,
         pull_r: float = 0.30,
         trail_r: float = 0.35,
-        max_hold_bars: int = 24,
+        max_hold_bars: int = 0,  # 0 = no time kill, profit exits only
         round_trip_price: float = 0.0,
         min_h1_bars: int = 30,
         daily_target_r: float = 0.0,
@@ -54,6 +68,8 @@ class PullPrevH1Scalper:
         pump_atr: float = 0.5,
         bigalign_enabled: bool = False,
         bigalign_mult: float = 1.0,
+        continuation_reentry: bool = True,
+        reverse_on_flip: bool = True,
     ):
         self.symbol = symbol
         self._logger = logger
@@ -71,6 +87,15 @@ class PullPrevH1Scalper:
         # and PF ~1.4-1.7 -> ~3.0-3.7 consistently across 2022-2025.
         self.bigalign_enabled = bool(bigalign_enabled)
         self.bigalign_mult = float(bigalign_mult)
+        # Continuation re-entry ("buy more"): after a trade closes, if the H1
+        # signal is still active in that direction and price has moved past the
+        # closed trade's entry, re-enter immediately instead of waiting for a
+        # fresh pull setup. The prior trade is already closed (profit banked).
+        self.continuation_reentry = bool(continuation_reentry)
+        # Flip-and-reverse: when a trade is closed by a valid OPPOSITE pull
+        # signal ("signal_flip"), that signal is also an entry — open the
+        # opposite side as soon as the close fills instead of only going flat.
+        self.reverse_on_flip = bool(reverse_on_flip)
         # Profit lock-in: never give back more than GIVEBACK_CAP of the max
         # profit the trade has touched (tight trailing stop that rises with the
         # peak). PUMP_ATR: a single M5 candle whose favorable body exceeds this
@@ -98,6 +123,10 @@ class PullPrevH1Scalper:
         self._run_ext = 0.0
         self._peak_profit = 0.0      # max favorable move (R) the trade has touched
         self._pending = None
+
+        # Last closed trade (for continuation re-entry / "buy more")
+        self._last_closed_dir = 0
+        self._last_closed_entry = 0.0
 
         # Daily guard state
         self._daily_r = 0.0
@@ -260,36 +289,58 @@ class PullPrevH1Scalper:
                 return dict(self._pending)
         return None
 
+    def _pull_setup_fires(self, dirn: int) -> bool:
+        """True when the M5 pullback-into-trend trigger fires in ``dirn``.
+
+        Shared by entry detection and by the opposite-signal close so that the
+        bot looks for a closing opportunity with exactly the same pattern it
+        uses to open: a two-close run, a pullback >= pull_r*ATR, then a turn
+        bar back in ``dirn``.
+        """
+        if self._atr <= 0 or dirn == 0 or len(self._c5) < 5:
+            return False
+        c0, c1, c2, c3, c4 = self._c5
+        # 2-close run aligned with the trend direction
+        if (c2 - c1) * dirn <= 0 or (c1 - c0) * dirn <= 0:
+            return False
+        # pullback bar (c3) against the move, deep enough
+        if (c2 - c3) * dirn < self.pull_r * self._atr:
+            return False
+        # turn bar (c4) back in the trend direction -> trigger
+        if (c4 - c3) * dirn <= 0:
+            return False
+        # Pattern-recognition gate ("bigalign"): require a large H1 body so we
+        # only trade pullbacks inside an impulse, not weak/chop H1 candles.
+        if self.bigalign_enabled and self._h1body < self.bigalign_mult * self._atr:
+            return False
+        return True
+
     def _evaluate_entry(self, ts: pd.Timestamp, bc: float):
         if self._atr <= 0 or self._h1dir == 0:
             return
-        if len(self._c5) < 5:
+        reason = None
+        if self._pull_setup_fires(self._h1dir):
+            reason = "pull"
+        # Continuation re-entry ("buy more"): the previous trade has already
+        # been closed (profit banked). If the H1 signal is still active in that
+        # direction and price has moved past the previous entry, re-enter now
+        # rather than waiting for the market to pull back again.
+        elif (self.continuation_reentry and self._last_closed_entry > 0
+                and self._h1dir == self._last_closed_dir):
+            moved_past = ((self._h1dir > 0 and bc > self._last_closed_entry)
+                          or (self._h1dir < 0 and bc < self._last_closed_entry))
+            if moved_past:
+                reason = "continuation"
+        if reason is None:
             return
-        c0, c1, c2, c3, c4 = self._c5
-        dirn = self._h1dir
-        # 2-close run aligned with the completed H1 direction
-        if (c2 - c1) * dirn <= 0 or (c1 - c0) * dirn <= 0:
-            return
-        # pullback bar (c3) against the favour, deep enough
-        if (c2 - c3) * dirn < self.pull_r * self._atr:
-            return
-        # turn bar (c4) back in the favour direction -> ENTER
-        if (c4 - c3) * dirn <= 0:
-            return
-        # Pattern-recognition gate ("bigalign"): require a large, aligned H1 body
-        # so we only trade pullbacks inside an impulse, not weak/chop H1 candles.
-        if self.bigalign_enabled:
-            if self._h1body < self.bigalign_mult * self._atr:
-                return
-            if (self._h1dir > 0) != (dirn > 0):
-                return
         if not self.can_trade:
             self._log(f"entry blocked by daily guard (daily_r={self._daily_r:+.3f})")
             return
         self._pending = {
             "type": "enter",
-            "direction": "BUY" if dirn > 0 else "SELL",
+            "direction": "BUY" if self._h1dir > 0 else "SELL",
             "entry": bc,
+            "reason": reason,
         }
 
     def _evaluate_exit(self, ts: pd.Timestamp, row: pd.DataFrame):
@@ -324,7 +375,12 @@ class PullPrevH1Scalper:
         #     return
         if wave > 0 and back >= self.trail_r * wave:
             self._pending = {"type": "exit", "reason": "trail", "price": bc}
-        elif self._hold >= self.max_hold_bars:
+        elif self._h1dir == -dirn and self._pull_setup_fires(self._h1dir):
+            # Closing opportunity: the trend has flipped against the position
+            # and the SAME pull-into-H1 trigger that opens trades now fires in
+            # the opposite direction. No arbitrary stop — the signal closes.
+            self._pending = {"type": "exit", "reason": "signal_flip", "price": bc}
+        elif self.max_hold_bars > 0 and self._hold >= self.max_hold_bars:
             self._pending = {"type": "exit", "reason": "max_hold", "price": bc}
 
     # ── confirm / cancel ─────────────────────────────────────────────
@@ -383,11 +439,27 @@ class PullPrevH1Scalper:
             self._daily_r += r
             self._log(f"closed {self._pos:+d} @ {px:.2f} r={r:+.3f} "
                       f"daily_r={self._daily_r:+.3f}")
+        # Remember this close so the next bar can "buy more" on continuation.
+        old_pos = self._pos
+        self._last_closed_dir = old_pos
+        self._last_closed_entry = self._entry
         self._pos = 0
         self._entry = 0.0
         self._run_ext = 0.0
         self._hold = 0
         self._pending = None
+        # Flip-and-reverse: a `signal_flip` close was triggered by a VALID pull
+        # setup in the opposite direction. That same signal is now an entry, so
+        # arm it immediately — the bot opens the opposite side as soon as this
+        # close fills (next tick), rather than waiting for a new bar.
+        if (self.reverse_on_flip and p.get("reason") == "signal_flip"
+                and old_pos != 0 and self.can_trade):
+            self._pending = {
+                "type": "enter",
+                "direction": "BUY" if old_pos < 0 else "SELL",
+                "entry": px,
+                "reason": "reversal",
+            }
 
     def pending_action(self):
         return dict(self._pending) if self._pending else None
