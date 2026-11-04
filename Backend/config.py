@@ -283,20 +283,18 @@ PULL_REVERSE_ON_FLIP = _env_bool("PULL_REVERSE_ON_FLIP", True)
 # trail exits were filled far past the intended price -> the entire -4.82 bleed).
 # Falls back to a market close if the broker rejects the level; pump-atr tip
 # exits are untouched.
-# PER-SYMBOL, evidence-backed by _bt_trailstop_validate.py (2025 + 2026, M1
-# touch-fill modeling):
-#   US30 / US100  -> ON.  Broker stop lifts WR ~60% and PF ~2.1-2.6 vs ~1.0-1.4
-#                    bar-close. These two bled live; the stop fixes it.
-#   XAUUSD        -> OFF. Gold's tight trail_r=0.15 gets chopped by intra-bar
-#                    noise under a real broker stop (PF drops to ~0.9-0.04 in
-#                    backtest); gold did NOT bleed live, keep its bar-close trail.
+# PER-SYMBOL broker-side trailing stop (stopLevel ratcheted via modify_position).
+# Owner decision: broker stop DISABLED for every pair — exits are market closes
+# driven by the bot's own exit engine, so the broker never closes a trade.
+# (Historically US30/US100 defaulted ON; set PULL_TRAIL_STOP_{SYM}=true to
+# re-enable per symbol.)
 PULL_TRAIL_STOP_ENABLED = {
     "XAUUSD": _env_bool("PULL_TRAIL_STOP_XAUUSD", False),
-    "US100": _env_bool("PULL_TRAIL_STOP_US100", True),
+    "US100": _env_bool("PULL_TRAIL_STOP_US100", False),
     "JP225": _env_bool("PULL_TRAIL_STOP_JP225", False),
     "DE40": _env_bool("PULL_TRAIL_STOP_DE40", False),
     "US500": _env_bool("PULL_TRAIL_STOP_US500", False),
-    "US30": _env_bool("PULL_TRAIL_STOP_US30", True),
+    "US30": _env_bool("PULL_TRAIL_STOP_US30", False),
 }
 # Legacy global switch: only when EXPLICITLY set true (PULL_TRAIL_STOP_ENABLED=true)
 # does it force the per-symbol value ON for every enabled pull pair (used by
