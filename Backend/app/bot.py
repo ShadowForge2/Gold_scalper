@@ -65,6 +65,8 @@ class Bot:
         self._symbol_pull_entry: Dict[str, bool] = {}   # current trade is a pull entry
         self._symbol_pull_cache_ts: Dict[str, float] = {}  # M1 history fetch time
         self._symbol_pull_last_stop: Dict[str, float] = {}  # last stopLevel ratcheted per symbol (broker stop sync)
+        self._symbol_pull_disaster_stop: Dict[str, float] = {}  # last disaster stopLevel armed per symbol
+        self._symbol_pull_disaster_bar: Dict[str, object] = {}  # completed M5 ts last disaster-stop re-arm was evaluated for
         self._symbol_pull_last_pos: Dict[str, Dict] = {}  # last known pull position per symbol (for broker-stop close recording)
         self._symbol_pos_missing_since: Dict[str, float] = {}  # first tick a pull position vanished from the snapshot
         self._last_pull_warn_ts: float = 0.0  # throttle for pull history warnings
@@ -111,6 +113,7 @@ class Bot:
                         bigalign_mult=float(pp.get("bigalign_mult", 1.0)),
                         continuation_reentry=bool(getattr(cfg, "PULL_CONTINUATION_REENTRY", True)),
                         reverse_on_flip=bool(getattr(cfg, "PULL_REVERSE_ON_FLIP", True)),
+                        disaster_reeval_atr=float(getattr(cfg, "PULL_DISASTER_REEVAL_ATR", 1.0)),
                     )
                     self.logger.info(
                         f"[{sym}] Pull scalper enabled (pull {pull_eng.pull_r}R "
@@ -425,6 +428,7 @@ class Bot:
             bigalign_mult=float(pp.get("bigalign_mult", 1.0)),
             continuation_reentry=bool(getattr(cfg, "PULL_CONTINUATION_REENTRY", True)),
             reverse_on_flip=bool(getattr(cfg, "PULL_REVERSE_ON_FLIP", True)),
+            disaster_reeval_atr=float(getattr(cfg, "PULL_DISASTER_REEVAL_ATR", 1.0)),
         )
 
     def _ensure_symbol_state(self, sym: str) -> None:
@@ -1118,6 +1122,238 @@ class Bot:
             break
         return False
 
+    def _disaster_stop_enabled(self, sym: str) -> bool:
+        enabled = getattr(cfg, "PULL_DISASTER_SL_ENABLED", {})
+        if isinstance(enabled, dict):
+            return bool(enabled.get(sym, False))
+        return bool(enabled)
+
+    def _set_disaster_stop(self, sym: str, ticket, level: float, tag: str) -> None:
+        """Push a disaster-stop level to the broker and verify it took."""
+        try:
+            ok = self.client.modify_position(ticket, stop_loss=level)
+        except Exception as e:
+            self.logger.warning(f"[{sym}] disaster stop {tag} failed: {e}")
+            return
+        if not ok:
+            self.logger.warning(
+                f"[{sym}] disaster stop {tag} rejected ({level:.2f}) — trading unprotected"
+            )
+            return
+        applied = self._verify_pull_stop(sym, ticket, level)
+        self._symbol_pull_disaster_stop[sym] = level
+        if applied:
+            self.logger.signal(
+                f"[{sym}] Disaster stop {tag} & VERIFIED -> {level:.2f}"
+            )
+        else:
+            self.logger.warning(
+                f"[{sym}] Disaster stop {tag} VERIFY FAILED — broker returned OK but no "
+                f"SL ~{level:.2f} (demo may ignore stopLevel). Trading unprotected."
+            )
+
+    def _arm_pull_disaster_stop(self, sym: str, ticket, direction: str,
+                                price: float, atr: float) -> None:
+        """Arm the wide flash-crash guard right after a pull entry fills."""
+        if not ticket or not self._disaster_stop_enabled(sym):
+            return
+        mult = float(getattr(cfg, "PULL_DISASTER_SL_MULT", 5.0))
+        if atr <= 0 or price <= 0 or mult <= 0:
+            return
+        is_long = str(direction).upper() == "BUY"
+        level = price - mult * atr if is_long else price + mult * atr
+        if level <= 0:
+            return
+        self._symbol_pull_disaster_bar.pop(sym, None)
+        self._set_disaster_stop(sym, ticket, level, "armed")
+
+    def _sync_pull_disaster_stop(self, sym: str, pos: Dict) -> None:
+        """Keep the wide broker disaster stop out of the way while managing.
+
+        The stop is a flash-crash guard only. It is re-anchored back to
+        DISASTER_SL_MULT x ATR only when price drifts within REARM_ATR x ATR of
+        it AND the last completed M5 bar was normal (not a spike). On a spike
+        bar it is left untouched so the spike is actually capped.
+        """
+        if not self._disaster_stop_enabled(sym):
+            return
+        eng = self._symbol_pull_engine.get(sym)
+        if eng is None or not eng.in_position:
+            return
+        pending = eng.pending_action()
+        if pending is not None and pending.get("type") == "exit":
+            return
+        atr = eng.atr
+        mult = float(getattr(cfg, "PULL_DISASTER_SL_MULT", 5.0))
+        if atr <= 0 or mult <= 0:
+            return
+        ticket = pos.get("ticket")
+        if not ticket:
+            return
+        is_long = str(pos.get("type", "BUY")).upper() == "BUY"
+        price = float(pos.get("price_current", pos.get("price_open", 0)) or 0)
+        if price <= 0:
+            return
+        desired = eng.disaster_stop_level(price, mult)
+        if desired <= 0:
+            return
+        tracked = self._symbol_pull_disaster_stop.get(sym) or 0.0
+        pos_sl = float(pos.get("sl", 0) or 0)
+        bar_ts = getattr(eng, "_last_m5_ts", None)
+        fresh_bar = self._symbol_pull_disaster_bar.get(sym) != bar_ts
+
+        if not tracked and not pos_sl:
+            # No guard at all (new/recovered/manual) — arm it, once per bar.
+            if not fresh_bar:
+                return
+            self._symbol_pull_disaster_bar[sym] = bar_ts
+            self._set_disaster_stop(sym, ticket, desired, "armed")
+            return
+
+        if not tracked:
+            # An existing stop (e.g. the old tight trail) is still on the trade.
+            # Adopt the disaster policy: push it out to the far guard on a normal
+            # bar (never during a spike), otherwise keep the wider of the two.
+            if not fresh_bar:
+                return
+            self._symbol_pull_disaster_bar[sym] = bar_ts
+            if not eng.last_bar_normal():
+                return
+            tighter = ((is_long and desired < pos_sl - 1e-9)
+                       or (not is_long and desired > pos_sl + 1e-9))
+            if tighter:
+                self._set_disaster_stop(sym, ticket, desired, "migrated")
+            else:
+                self._symbol_pull_disaster_stop[sym] = pos_sl
+            return
+
+        # Guard already tracked: re-arm once per completed bar, only on a normal
+        # bar, and only when price has drifted close to it.
+        if not fresh_bar:
+            return
+        self._symbol_pull_disaster_bar[sym] = bar_ts
+        if not eng.last_bar_normal():
+            return
+        dist = (price - tracked) if is_long else (tracked - price)
+        rearm = float(getattr(cfg, "PULL_DISASTER_SL_REARM_ATR", 1.0)) * atr
+        if dist > rearm:
+            return
+        # Only ever move the stop FURTHER away; never tighten it.
+        if is_long and desired >= tracked - 1e-9:
+            return
+        if not is_long and desired <= tracked + 1e-9:
+            return
+        self._set_disaster_stop(sym, ticket, desired, "re-armed")
+
+    def _disaster_guard_breached(self, sym: str, tracked: float, last_pos: Dict,
+                                 eng=None) -> bool:
+        """True when the broker closed the position at/through the disaster stop.
+
+        Requires BOTH a verified-empty broker snapshot (not a failed poll) and a
+        fresh quote at/beyond the tracked guard level, so a stale/empty snapshot
+        can never be mistaken for a stop-out and flip the bot on noise.
+        """
+        if tracked <= 0:
+            return False
+        try:
+            live = self.client.get_positions(symbol=sym)
+        except Exception as e:
+            self.logger.warning(f"[{sym}] disaster check: broker snapshot failed: {e}")
+            return False
+        if live is None or len(live) > 0:
+            return False
+        info = self.client.get_symbol_info(sym)
+        if info is None:
+            return False
+        side = str((last_pos or {}).get("type", "")).upper()
+        if side == "BUY":
+            is_long = True
+        elif side == "SELL":
+            is_long = False
+        elif eng is not None and getattr(eng, "_pos", 0):
+            is_long = eng._pos > 0
+        else:
+            return False
+        ref = float(info.get("bid" if is_long else "ask", 0) or 0)
+        if ref <= 0:
+            ref = float((last_pos or {}).get("price_current", 0) or 0)
+        if ref <= 0:
+            return False
+        return ref <= tracked if is_long else ref >= tracked
+
+    async def _handle_disaster_exit(self, sym: str, eng, last_pos: Dict,
+                                    tracked: float) -> None:
+        """The broker's disaster stop closed the trade.
+
+        A sudden move the running signal did not anticipate produced this fill,
+        so re-evaluate the signal IMMEDIATELY (no waiting for the next M5 bar):
+        if it has changed (H1 flip or a sudden live reversal), arm the opposite
+        entry at once. Normal risk/market/duplicate guards still apply when the
+        next tick actually opens it.
+        """
+        account = self.client.get_account_info()
+        balance = account.get("balance", 0) if account else 0
+        direction = str((last_pos or {}).get("type", "")).upper()
+        if direction not in ("BUY", "SELL"):
+            direction = "BUY" if getattr(eng, "_pos", 1) > 0 else "SELL"
+        closed_dir = 1 if direction == "BUY" else -1
+        exit_px = float(tracked or (last_pos or {}).get("sl", 0) or 0)
+        exit_data = dict(last_pos or {})
+        exit_data["price_current"] = exit_px
+        exit_data["price_close"] = exit_px
+        self.position_manager.note_closed(
+            exit_data, exit_reason="disaster_stop", score=0, balance=balance)
+
+        # A broker-side close never produced an engine exit action — force the
+        # engine flat so it does not keep a phantom position forever.
+        eng.force_flat(exit_price=exit_px)
+
+        self._symbol_pull_last_stop[sym] = 0.0
+        self._symbol_pull_disaster_stop[sym] = 0.0
+        self._symbol_pull_disaster_bar.pop(sym, None)
+        self._symbol_pull_last_pos[sym] = {}
+        self._symbol_pull_entry[sym] = False
+        self._symbol_pos_missing_since[sym] = None
+        self._symbol_event_start_ts[sym] = None
+        self._symbol_engine_failures[sym] = 0
+
+        info = self.client.get_symbol_info(sym) or {}
+        px = float(info.get("ask" if closed_dir < 0 else "bid", 0) or 0)
+
+        new_dir = 0
+        if getattr(cfg, "PULL_DISASTER_REEVAL_ENABLED", True):
+            new_dir = eng.reevaluate_signal(closed_dir, px)
+        new_side = ""
+        if new_dir != 0:
+            new_side = "BUY" if new_dir > 0 else "SELL"
+            if eng.force_entry(new_side, px, reason="disaster_reeval"):
+                self.logger.signal(
+                    f"[{sym}] DISASTER STOP {direction} @ {exit_px:.2f} — signal "
+                    f"CHANGED: immediate re-eval -> {new_side} (no waiting)"
+                )
+            else:
+                self.logger.signal(
+                    f"[{sym}] DISASTER STOP {direction} @ {exit_px:.2f} — signal "
+                    f"changed to {new_side} but entry blocked (guard/risk)"
+                )
+        else:
+            self.logger.signal(
+                f"[{sym}] DISASTER STOP {direction} @ {exit_px:.2f} — signal "
+                f"unchanged, standing down (normal scan resumes)"
+            )
+
+        # Stay IDLE so the next tick consumes the armed pending entry (if any)
+        # and otherwise resumes the normal scan.
+        self._symbol_states[sym] = self.STATES["IDLE"]
+        await self._notify(
+            "trade_close",
+            f"Trade Closed — {sym}",
+            f"{direction} {sym} closed (disaster_stop) @ {exit_px:.2f}"
+            + (f" | re-eval -> {new_side}" if new_side else " | signal unchanged"),
+            {"symbol": sym, "direction": direction,
+             "exit_reason": "disaster_stop", "reeval_direction": new_dir},
+        )
+
     def _actual_fill_price(self, sym: str, pos: Dict, held_minutes: float) -> float:
         """Best-effort actual fill price for bookkeeping after a close.
 
@@ -1166,7 +1402,7 @@ class Bot:
         now = time.time()
         if recent is None:
             return None
-        if not eng.warm_up(now):
+        if not eng.warm_up(now) and eng.pending_action() is None:
             return None
         try:
             action = eng.feed(recent, now_ts=now)
@@ -1325,6 +1561,21 @@ class Bot:
         sym_positions = [p for p in pnl_data.get("positions", []) if p.get("_symbol_code") == sym]
 
         if not sym_positions:
+            eng = self._symbol_pull_engine.get(sym)
+            last_pos = self._symbol_pull_last_pos.get(sym)
+            tracked = self._symbol_pull_disaster_stop.get(sym) or 0.0
+            # Disaster stop: detect it immediately (verified-empty broker
+            # snapshot + a fresh quote beyond the guard) instead of waiting out
+            # the missing-poll grace, then re-evaluate the signal at once.
+            if (eng is not None and eng.in_position and tracked > 0
+                    and self._disaster_guard_breached(sym, tracked, last_pos, eng)):
+                self.logger.warning(
+                    f"[{sym}] DISASTER STOP breached — broker closed the position; "
+                    f"re-evaluating signal immediately"
+                )
+                await self._handle_disaster_exit(sym, eng, last_pos, tracked)
+                return
+
             grace = getattr(cfg, "POSITION_GRACE_SECONDS", 30)
             # Grace is measured from when the position first VANISHED from the
             # snapshot, not from entry: a trade older than `grace` must not be
@@ -1342,11 +1593,9 @@ class Bot:
                 return
             self._symbol_pos_missing_since[sym] = None
             self.logger.info(f"[{sym}] Position gone (external close / margin call) — resetting state")
-            eng = self._symbol_pull_engine.get(sym)
             # If this was a pull trade closed by the ratcheted broker stop, record
             # it as a trail exit at the stop level so the loss shows up in history
             # (previously this branch left it unrecorded).
-            last_pos = self._symbol_pull_last_pos.get(sym)
             if eng is not None and eng.in_position:
                 fill_px = 0.0
                 if last_pos:
@@ -1359,12 +1608,14 @@ class Bot:
                     self.position_manager.note_closed(
                         exit_data, exit_reason="trail",
                         score=0, balance=bal2)
-                eng.confirm_exit(exit_price=fill_px or None)
+                eng.force_flat(exit_price=fill_px or None)
             self._symbol_states[sym] = self.STATES["IDLE"]
             self._symbol_event_start_ts[sym] = None
             self._symbol_pull_entry[sym] = False
             self._symbol_engine_failures[sym] = 0
             self._symbol_pull_last_stop[sym] = 0.0
+            self._symbol_pull_disaster_stop[sym] = 0.0
+            self._symbol_pull_disaster_bar.pop(sym, None)
             self._symbol_pull_last_pos[sym] = {}
             return
 
@@ -1487,6 +1738,8 @@ class Bot:
                                 self._symbol_event_start_ts[sym] = None
                                 self._symbol_pull_entry[sym] = False
                                 self._symbol_pull_last_stop[sym] = 0.0
+                                self._symbol_pull_disaster_stop[sym] = 0.0
+                                self._symbol_pull_disaster_bar.pop(sym, None)
                                 self._symbol_pull_last_pos[sym] = {}
                                 await self._notify(
                                     "trade_close",
@@ -1495,10 +1748,9 @@ class Bot:
                                     {"symbol": sym, "direction": direction, "exit_reason": "max_hold_watchdog", "pnl": pnl},
                                 )
                             return
-                    # Still holding: ratchet the broker trailing stop on each
-                    # tick so a fast move closes at the intended trail price
-                    # instead of slipping on a market DELETE.
-                    self._sync_pull_trail_stop(sym, pos)
+                    # Still holding: keep the wide disaster stop out of the way
+                    # (flash-crash guard only — it must not close a managed trade).
+                    self._sync_pull_disaster_stop(sym, pos)
                     return
                 exit_reason = action.get("reason", "pull_exit")
                 self.logger.signal(
@@ -1528,6 +1780,8 @@ class Bot:
                     self._symbol_event_start_ts[sym] = None
                     self._symbol_pull_entry[sym] = False
                     self._symbol_pull_last_stop[sym] = 0.0
+                    self._symbol_pull_disaster_stop[sym] = 0.0
+                    self._symbol_pull_disaster_bar.pop(sym, None)
                     self._symbol_pull_last_pos[sym] = {}
                     await self._notify(
                         "trade_close",
@@ -1764,6 +2018,9 @@ class Bot:
                 if pull_eng is not None:
                     pull_eng.confirm_entry(actual_fill)
                     self._symbol_pull_entry[sym] = True
+                    self._arm_pull_disaster_stop(
+                        sym, ticket, direction, actual_fill, atr_at_entry
+                    )
                 else:
                     self._symbol_pull_entry[sym] = False
             self.logger.info(

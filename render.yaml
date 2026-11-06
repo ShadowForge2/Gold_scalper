@@ -113,6 +113,14 @@ services:
         value: "true"
       - key: PULL_REVERSE_ON_FLIP
         value: "true"
+      - key: PULL_DISASTER_SL_MULT
+        value: "5.0"
+      - key: PULL_DISASTER_SL_REARM_ATR
+        value: "1.0"
+      - key: PULL_DISASTER_REEVAL_ENABLED
+        value: "true"
+      - key: PULL_DISASTER_REEVAL_ATR
+        value: "1.0"
       - key: PULL_BIG_ALIGN_ENABLED
         value: "false"
       - key: PULL_BIG_ALIGN_XAUUSD_MULT

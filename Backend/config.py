@@ -301,6 +301,32 @@ PULL_TRAIL_STOP_ENABLED = {
 # deployments that only know the old knob). Unset/absent leaves each symbol's
 # own PULL_TRAIL_STOP_{SYM} value authoritative.
 PULL_TRAIL_STOP_DEFAULT = _env_bool("PULL_TRAIL_STOP_ENABLED", False)
+# ── Disaster stop (broker-side, deliberately out of the way) ─────────────
+# A very wide broker hard stop that exists ONLY as a flash-crash / market-
+# manipulation guard. It is not an exit rule and must never close a trade the
+# bot is still managing. While the signal is active the bot re-anchors it to
+# DISASTER_SL_MULT x ATR whenever price drifts within REARM_ATR x ATR of it,
+# but ONLY on a normal (non-spike) completed M5 bar — so ordinary retracements
+# never reach it, while a nanosecond adverse spike the bot cannot react to is
+# still capped. Favorable spikes are still banked by pump_tip.
+PULL_DISASTER_SL_ENABLED = {
+    "XAUUSD": _env_bool("PULL_DISASTER_SL_XAUUSD", True),
+    "US100": _env_bool("PULL_DISASTER_SL_US100", True),
+    "JP225": _env_bool("PULL_DISASTER_SL_JP225", True),
+    "DE40": _env_bool("PULL_DISASTER_SL_DE40", True),
+    "US500": _env_bool("PULL_DISASTER_SL_US500", True),
+    "US30": _env_bool("PULL_DISASTER_SL_US30", True),
+}
+PULL_DISASTER_SL_MULT = _env_float("PULL_DISASTER_SL_MULT", 5.0)
+PULL_DISASTER_SL_REARM_ATR = _env_float("PULL_DISASTER_SL_REARM_ATR", 1.0)
+# Immediate post-disaster re-evaluation. A disaster-stop fill means the market
+# made a sudden move the running signal did not anticipate. Instead of waiting
+# for the next completed M5 bar, the bot re-reads the signal at once: if the H1
+# direction has flipped, or price just reversed >= REEVAL_ATR x ATR from the
+# last completed close against the closed trade, it switches with the market
+# immediately (one position at a time; normal entry guards still apply).
+PULL_DISASTER_REEVAL_ENABLED = _env_bool("PULL_DISASTER_REEVAL_ENABLED", True)
+PULL_DISASTER_REEVAL_ATR = _env_float("PULL_DISASTER_REEVAL_ATR", 1.0)
 # Percentage-of-ATR guard used when ratcheting the broker stop: we never set a
 # stopLevel closer to market than this fraction of ATR, because Capital.com
 # rejects stops too close to the current price (min-stop-distance rule). 0.0

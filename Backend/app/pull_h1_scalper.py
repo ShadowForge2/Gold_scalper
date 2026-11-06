@@ -69,6 +69,7 @@ class PullPrevH1Scalper:
         bigalign_mult: float = 1.0,
         continuation_reentry: bool = True,
         reverse_on_flip: bool = True,
+        disaster_reeval_atr: float = 1.0,
     ):
         self.symbol = symbol
         self._logger = logger
@@ -95,6 +96,10 @@ class PullPrevH1Scalper:
         # signal ("signal_flip"), that signal is also an entry — open the
         # opposite side as soon as the close fills instead of only going flat.
         self.reverse_on_flip = bool(reverse_on_flip)
+        # Immediate post-disaster re-evaluation: a sudden adverse LIVE move of
+        # this many ATR from the last completed close is treated as the signal
+        # changing with the market (used when the broker disaster stop fires).
+        self.disaster_reeval_atr = float(disaster_reeval_atr)
         # PUMP_ATR: a single M5 candle whose favorable body exceeds this multiple
         # of the H1 ATR is a sudden pump — exit at that candle's close to capture
         # the tip instead of waiting for a retrace.
@@ -107,6 +112,7 @@ class PullPrevH1Scalper:
         # State
         self._last_m5_ts = None      # last fully processed completed M5 bar
         self._last_m5_close = None
+        self._last_m5_body = 0.0     # |close-open| of that bar (spike detector)
         self._c5 = []                # last 5 completed M5 closes (newest last)
         self._c5_ts = []
         self._atr = 0.0              # ATR of the last completed H1 candle
@@ -206,6 +212,9 @@ class PullPrevH1Scalper:
         if self._last_m5_ts is None:
             self._last_m5_ts = completed.index[-1]
             self._last_m5_close = float(completed["close"].iloc[-1])
+            self._last_m5_body = abs(
+                float(completed["close"].iloc[-1]) - float(completed["open"].iloc[-1])
+            )
             # Prime the rolling window with the last few completed closes.
             tail = completed["close"].iloc[-5:]
             self._c5 = [float(v) for v in tail.values]
@@ -220,7 +229,6 @@ class PullPrevH1Scalper:
         self._pos = 1 if str(direction).upper() == "BUY" else -1
         self._entry = float(entry_price)
         self._run_ext = float(entry_price)
-        self._peak_profit = 0.0
         # Anchor the hold clock to the position's REAL age: re-adopting a
         # still-open trade on recovery must not grant a fresh max-hold window
         # (each recovery resetting _hold to 0 let old trades dodge max_hold
@@ -280,6 +288,7 @@ class PullPrevH1Scalper:
                 self._evaluate_exit(ts, row)
             self._last_m5_ts = ts
             self._last_m5_close = bc
+            self._last_m5_body = abs(bc - float(row["open"]))
             if self._pending is not None:
                 return dict(self._pending)
         return None
@@ -403,16 +412,35 @@ class PullPrevH1Scalper:
             # short: stop stays above the running low
             return float(self._run_ext + (1.0 - self.trail_r) * wave)
 
-    def confirm_exit(self, exit_price: float = None) -> None:
-        p = self._pending
-        if p is None or p.get("type") != "exit":
-            return
-        # Prefer the ACTUAL market fill passed by the bot over the engine's
-        # bar-close estimate, so daily-R bookkeeping reflects the real price.
-        px = float(exit_price) if exit_price not in (None, 0) else float(p.get("price", 0.0) or self._last_m5_close or 0.0)
-        # Anchor R bookkeeping to the ATR captured at entry; if that is missing
-        # (recovered position with no entry ATR) fall back to the current ATR so
-        # the daily guard keeps counting R instead of silently dropping the trade.
+    def disaster_stop_level(self, price: float, mult: float) -> float:
+        """Wide broker disaster-stop level, ``mult`` x ATR away from ``price``.
+
+        This is a flash-crash guard only — it is deliberately far from market so
+        normal retracements never reach it. Returns 0.0 when flat/no ATR.
+        """
+        if self._pos == 0 or self._atr <= 0 or mult <= 0 or price <= 0:
+            return 0.0
+        if self._pos > 0:
+            return float(price - mult * self._atr)
+        return float(price + mult * self._atr)
+
+    def last_bar_normal(self) -> bool:
+        """True when the last completed M5 bar was NOT a spike.
+
+        A spike body (>= pump_atr x ATR) is exactly what the disaster stop is
+        meant to catch, so the bot must not re-arm the stop away on such a bar.
+        """
+        if self._atr <= 0:
+            return True
+        return self._last_m5_body < self.pump_atr * self._atr
+
+    def _book_close(self, px: float) -> int:
+        """Reset the open position and record its R; returns the closed side.
+
+        Shared by confirm_exit() (bot-driven close) and force_flat() (the broker
+        closed on its own). Keeping one path means daily-R bookkeeping and the
+        continuation/reversal anchors stay consistent either way.
+        """
         atr_ref = self._atr_entry if self._atr_entry > 0 else self._atr
         if px and self._pos != 0 and atr_ref > 0:
             gross = (px - self._entry) * self._pos / atr_ref
@@ -420,7 +448,6 @@ class PullPrevH1Scalper:
             self._daily_r += r
             self._log(f"closed {self._pos:+d} @ {px:.2f} r={r:+.3f} "
                       f"daily_r={self._daily_r:+.3f}")
-        # Remember this close so the next bar can "buy more" on continuation.
         old_pos = self._pos
         self._last_closed_dir = old_pos
         self._last_closed_entry = self._entry
@@ -429,6 +456,16 @@ class PullPrevH1Scalper:
         self._run_ext = 0.0
         self._hold = 0
         self._pending = None
+        return old_pos
+
+    def confirm_exit(self, exit_price: float = None) -> None:
+        p = self._pending
+        if p is None or p.get("type") != "exit":
+            return
+        # Prefer the ACTUAL market fill passed by the bot over the engine's
+        # bar-close estimate, so daily-R bookkeeping reflects the real price.
+        px = float(exit_price) if exit_price not in (None, 0) else float(p.get("price", 0.0) or self._last_m5_close or 0.0)
+        old_pos = self._book_close(px)
         # Flip-and-reverse: a `signal_flip` close was triggered by a VALID pull
         # setup in the opposite direction. That same signal is now an entry, so
         # arm it immediately — the bot opens the opposite side as soon as this
@@ -441,6 +478,58 @@ class PullPrevH1Scalper:
                 "entry": px,
                 "reason": "reversal",
             }
+
+    def force_flat(self, exit_price: float = None) -> int:
+        """Flatten WITHOUT requiring a pending exit action.
+
+        The broker disaster stop closes a trade on its own, so the engine never
+        sees an exit action. Without this it would keep a phantom position and
+        never evaluate another entry (it only enters when ``_pos == 0``).
+        Returns the side that was closed (0 when already flat).
+        """
+        if self._pos == 0:
+            self._pending = None
+            return 0
+        px = float(exit_price) if exit_price not in (None, 0) else float(self._last_m5_close or 0.0)
+        return self._book_close(px)
+
+    def reevaluate_signal(self, closed_dir: int, price: float = 0.0) -> int:
+        """Immediate post-disaster signal re-check — no bar wait.
+
+        A disaster-stop fill means the market made a sudden move the running
+        signal did not anticipate. Re-read the signal NOW: if the H1 direction
+        has flipped against the closed position, or price has just reversed
+        >= disaster_reeval_atr x ATR from the last completed close against it,
+        the signal has changed. Returns +1/-1 for the new direction, else 0.
+        """
+        if closed_dir == 0:
+            return 0
+        if self._h1dir != 0 and self._h1dir != closed_dir:
+            return int(self._h1dir)
+        if price > 0 and self._atr > 0 and self._last_m5_close:
+            adverse = (price - self._last_m5_close) * closed_dir
+            if adverse <= -self.disaster_reeval_atr * self._atr:
+                return -closed_dir
+        return 0
+
+    def force_entry(self, direction: str, price: float = 0.0,
+                    reason: str = "disaster_reeval") -> bool:
+        """Arm an immediate entry without waiting for a new completed bar.
+
+        The next bot tick consumes the pending enter through the normal
+        entry path (risk/market/duplicate guards still apply).
+        """
+        if self._pos != 0:
+            return False
+        if not self.can_trade:
+            return False
+        self._pending = {
+            "type": "enter",
+            "direction": direction,
+            "entry": float(price) if price > 0 else float(self._last_m5_close or 0.0),
+            "reason": reason,
+        }
+        return True
 
     def pending_action(self):
         return dict(self._pending) if self._pending else None
