@@ -48,7 +48,7 @@ services:
       - key: MAX_SPREAD_PIPS
         value: "50.0"
       - key: MAX_SPREAD_PIPS_XAUUSD
-        value: "35.0"
+        value: "80.0"
       - key: MAX_DRIFT_XAUUSD
         value: "0.50"
       - key: MAX_DRIFT_US100

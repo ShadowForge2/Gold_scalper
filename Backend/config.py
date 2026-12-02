@@ -164,7 +164,7 @@ SYMBOL_MARGIN_FACTOR = {
 
 # Per-symbol spread limits (pips)
 SYMBOL_MAX_SPREAD = {
-    "XAUUSD": _env_float("MAX_SPREAD_PIPS_XAUUSD", 35.0),
+    "XAUUSD": _env_float("MAX_SPREAD_PIPS_XAUUSD", 80.0),
     "US100": _env_float("MAX_SPREAD_PIPS_US100", 50.0),
     "JP225": _env_float("MAX_SPREAD_PIPS_JP225", 50.0),
     "DE40": _env_float("MAX_SPREAD_PIPS_DE40", 50.0),
