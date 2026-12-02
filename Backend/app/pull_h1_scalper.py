@@ -20,11 +20,16 @@ per-symbol state machine so the bot can trade it live:
             * trail      — the M5 close gives back >= trail_r of the wave from
                            entry; a backstop that banks whatever is left.
           max_hold_bars <= 0 DISABLES the horizon cap entirely (no clock).
-  RE-ENTRY: after a close banks its profit, if the H1 signal is STILL active in
-          the same direction and price has moved past the closed entry, the
-          engine buys again immediately ("buy more", continuation_reentry) —
-          the previous trade is already closed. Otherwise it waits for a fresh
-          pull setup.
+  RE-ENTRY: only after a PROFITABLE close.
+          * continuation ("buy more"): if the just-closed trade was profitable,
+            the H1 signal is STILL active in the same direction and price has
+            RETRACED BACK to/beyond the closed entry (e.g. long closed after
+            100 -> 110, price falls back to 99/98/100), re-enter there to bank
+            another move in the same signal.
+          * flip-reverse: a `signal_flip` close re-enters the opposite side only
+            when that close was profitable.
+          A LOSING close never re-enters/flips — it goes flat and waits for the
+          next fresh pull setup (the next signal).
 
 Live fill handling (same convention as the wave/momentum engines):
   - The engine emits an ENTER action when a trigger fires on a completed M5
@@ -87,14 +92,15 @@ class PullPrevH1Scalper:
         # and PF ~1.4-1.7 -> ~3.0-3.7 consistently across 2022-2025.
         self.bigalign_enabled = bool(bigalign_enabled)
         self.bigalign_mult = float(bigalign_mult)
-        # Continuation re-entry ("buy more"): after a trade closes, if the H1
-        # signal is still active in that direction and price has moved past the
-        # closed trade's entry, re-enter immediately instead of waiting for a
-        # fresh pull setup. The prior trade is already closed (profit banked).
+        # Continuation re-entry ("buy more"): after a PROFITABLE close, if the
+        # H1 signal is still active in that direction and price RETRACES BACK
+        # to (or beyond) the closed trade's entry, re-enter there to bank
+        # another move. A losing close never continuation-re-enters.
         self.continuation_reentry = bool(continuation_reentry)
-        # Flip-and-reverse: when a trade is closed by a valid OPPOSITE pull
-        # signal ("signal_flip"), that signal is also an entry — open the
-        # opposite side as soon as the close fills instead of only going flat.
+        # Flip-and-reverse: when a PROFITABLE trade is closed by a valid
+        # OPPOSITE pull signal ("signal_flip"), that signal is also an entry —
+        # open the opposite side as soon as the close fills. A losing flip
+        # close never reverses; it waits for the next signal.
         self.reverse_on_flip = bool(reverse_on_flip)
         # Immediate post-disaster re-evaluation: a sudden adverse LIVE move of
         # this many ATR from the last completed close is treated as the signal
@@ -128,6 +134,10 @@ class PullPrevH1Scalper:
         # Last closed trade (for continuation re-entry / "buy more")
         self._last_closed_dir = 0
         self._last_closed_entry = 0.0
+        # Whether that last close was PROFITABLE (realised P&L net of round-trip
+        # cost > 0). Re-entry (continuation) and flip-reverse are allowed ONLY
+        # after a profitable close; a losing close waits for the next signal.
+        self._last_closed_profit = False
 
         # Daily guard state
         self._daily_r = 0.0
@@ -326,14 +336,18 @@ class PullPrevH1Scalper:
         if self._pull_setup_fires(self._h1dir):
             reason = "pull"
         # Continuation re-entry ("buy more"): the previous trade has already
-        # been closed (profit banked). If the H1 signal is still active in that
-        # direction and price has moved past the previous entry, re-enter now
-        # rather than waiting for the market to pull back again.
-        elif (self.continuation_reentry and self._last_closed_entry > 0
+        # been closed (profit banked). Only re-enter if that close was
+        # PROFITABLE — a losing close must wait for the next fresh signal. If
+        # the H1 signal is still active in that direction and price has
+        # RETRACED BACK to or beyond the closed trade's entry (e.g. long closed
+        # after running 100 -> 110, price falls back to 99/98/100), re-enter
+        # there to bank another move in the same still-active signal.
+        elif (self.continuation_reentry and self._last_closed_profit
+                and self._last_closed_entry > 0
                 and self._h1dir == self._last_closed_dir):
-            moved_past = ((self._h1dir > 0 and bc > self._last_closed_entry)
-                          or (self._h1dir < 0 and bc < self._last_closed_entry))
-            if moved_past:
+            retraced_to_entry = ((self._h1dir > 0 and bc <= self._last_closed_entry)
+                                 or (self._h1dir < 0 and bc >= self._last_closed_entry))
+            if retraced_to_entry:
                 reason = "continuation"
         if reason is None:
             return
@@ -442,12 +456,20 @@ class PullPrevH1Scalper:
         continuation/reversal anchors stay consistent either way.
         """
         atr_ref = self._atr_entry if self._atr_entry > 0 else self._atr
-        if px and self._pos != 0 and atr_ref > 0:
-            gross = (px - self._entry) * self._pos / atr_ref
-            r = gross - (self.round_trip_price / atr_ref)
-            self._daily_r += r
-            self._log(f"closed {self._pos:+d} @ {px:.2f} r={r:+.3f} "
-                      f"daily_r={self._daily_r:+.3f}")
+        profitable = False
+        if px and self._pos != 0:
+            gross_price = (px - self._entry) * self._pos
+            if atr_ref > 0:
+                r = gross_price / atr_ref - (self.round_trip_price / atr_ref)
+                self._daily_r += r
+                profitable = r > 0
+                self._log(f"closed {self._pos:+d} @ {px:.2f} r={r:+.3f} "
+                          f"daily_r={self._daily_r:+.3f}")
+            else:
+                # No ATR to normalize R, but the realised price P&L still tells
+                # us profit vs loss for the re-entry / flip gate.
+                profitable = gross_price > 0
+        self._last_closed_profit = profitable
         old_pos = self._pos
         self._last_closed_dir = old_pos
         self._last_closed_entry = self._entry
@@ -470,7 +492,10 @@ class PullPrevH1Scalper:
         # setup in the opposite direction. That same signal is now an entry, so
         # arm it immediately — the bot opens the opposite side as soon as this
         # close fills (next tick), rather than waiting for a new bar.
+        # ONLY on a profitable close: never flip a losing trade. A losing flip
+        # just goes flat and waits for the next signal.
         if (self.reverse_on_flip and p.get("reason") == "signal_flip"
+                and self._last_closed_profit
                 and old_pos != 0 and self.can_trade):
             self._pending = {
                 "type": "enter",

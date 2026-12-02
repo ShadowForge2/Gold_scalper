@@ -483,7 +483,13 @@ class Bot:
         )
 
     def _current_candidates(self) -> List[str]:
-        """Scanner top-K epics (canonicalized), or [] if the scanner is not ready."""
+        """Scanner top-K epics (canonicalized), or [] if the scanner is not ready.
+
+        When the universal scanner is disabled the whole-board scan is skipped
+        entirely — the bot only trades the manually configured symbols.
+        """
+        if not getattr(cfg, "UNIVERSAL_SCANNER_ENABLED", False):
+            return []
         if self.scanner is None or getattr(self.scanner, "client", None) is None:
             return []
         try:
@@ -560,7 +566,12 @@ class Bot:
             return
 
         active_syms = self._current_candidates()
-        refresh_syms = list(dict.fromkeys(list(self.symbols) + active_syms))
+        held_syms = [
+            p.get("_symbol_code")
+            for p in self.position_manager.open_positions
+            if p.get("_symbol_code")
+        ]
+        refresh_syms = list(dict.fromkeys(list(self.symbols) + active_syms + held_syms))
         pnl_data = self.position_manager.refresh(symbols=refresh_syms)
 
         if self.state == self.STATES["STOPPED"]:
@@ -652,22 +663,25 @@ class Bot:
         # Eligible pairs are then traded by the per-symbol pull engines (single
         # source of truth for entry/exit state). ─────────────────────────────
         # 1. Whole-board momentum leaders (cheap pre-filter across all markets).
+        #    Empty when the universal scanner is disabled (manual universe only).
         scan_candidates = self._current_candidates()
 
         # 2. Universal pull-into-H1 scanner: ranks the FULL universe (configured
         #    symbols + whole-board candidates) by the proven strategy's edge.
+        #    DISABLED by default — only runs when UNIVERSAL_SCANNER_ENABLED=true.
         scan_rank = []
-        try:
-            scan_rank = await self.universal_pull_scanner.scan_all(
-                self.client, symbols=scan_candidates,
-            )
-        except Exception as e:
-            self.logger.debug(f"[UNIVERSAL PULL] scan failed: {e}")
-            scan_rank = []
+        if getattr(cfg, "UNIVERSAL_SCANNER_ENABLED", False):
+            try:
+                scan_rank = await self.universal_pull_scanner.scan_all(
+                    self.client, symbols=scan_candidates,
+                )
+            except Exception as e:
+                self.logger.debug(f"[UNIVERSAL PULL] scan failed: {e}")
+                scan_rank = []
 
-        # 3. Combine into one priority-ordered active universe: proven-strategy
-        #    eligible symbols first, then any symbol still holding an open
-        #    position (never orphan a live trade).
+        # 3. Combine into one priority-ordered active universe. With the
+        #    universal scanner OFF this is the manually configured symbols plus
+        #    any symbol still holding an open position (never orphan a trade).
         active_syms: List[str] = []
         seen = set()
 
@@ -677,6 +691,10 @@ class Bot:
             seen.add(sym)
             active_syms.append(sym)
 
+        if not getattr(cfg, "UNIVERSAL_SCANNER_ENABLED", False):
+            for sym in self.symbols:
+                if not self._is_blacklisted(sym):
+                    _add(sym)
         for r in scan_rank:
             _add(self._canon_sym(r.get("symbol", "")))
         for sym in list(self._symbol_states.keys()):

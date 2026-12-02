@@ -266,15 +266,18 @@ PULL_MIN_H1_BARS = _env_int("PULL_MIN_H1_BARS", 30)  # completed H1 candles befo
 # is treated as a sudden pump; the trade exits at that candle's close to capture
 # the tip instead of waiting to trail.
 PULL_PUMP_ATR = _env_float("PULL_PUMP_ATR", 0.5)
-# Continuation re-entry ("buy more"): after a pull trade closes and banks its
-# profit, if the H1 signal is STILL active in that direction and price has moved
-# past the closed trade's entry, re-enter immediately instead of waiting for a
-# fresh pullback. Set false to require a fresh pull setup every time.
+# Continuation re-entry ("buy more"): after a PROFITABLE pull trade closes, if
+# the H1 signal is STILL active in that direction and price has RETRACED BACK to
+# (or beyond) the closed trade's entry (e.g. long closed after 100 -> 110, price
+# falls back to 99/98/100), re-enter there to bank another move in the same
+# signal. A LOSING close never continuation-re-enters — it waits for the next
+# signal. Set false to require a fresh pull setup every time.
 PULL_CONTINUATION_REENTRY = _env_bool("PULL_CONTINUATION_REENTRY", True)
 # Flip-and-reverse: when a valid pull setup fires in the OPPOSITE direction and
 # closes the current trade, that same signal immediately opens the opposite
-# side after the close fills (one position at a time, never stacked). The close
-# banks the old trade; the reversal rides the new signal.
+# side after the close fills (one position at a time, never stacked) — but ONLY
+# if the closed trade was PROFITABLE. A losing flip close just goes flat and
+# waits for the next signal.
 PULL_REVERSE_ON_FLIP = _env_bool("PULL_REVERSE_ON_FLIP", True)
 # Broker-side trailing stop (fixes the live fill-gap bleed). When enabled for a
 # symbol, the bot ratchets a real Capital.com stopLevel on each completed M5 bar
@@ -419,6 +422,12 @@ SYMBOL_PULL_PARAMS = {
 }
 
 
+
+# Universal pull scanner (whole-board discovery). DISABLED: the universal
+# ranking logic is not used — the bot trades ONLY the manually configured
+# SYMBOLS (minus BLACKLIST_SYMBOLS). To trade a new pair, add it to SYMBOLS and
+# enable its PULL_{SYM} engine manually. Set true to bring the board scan back.
+UNIVERSAL_SCANNER_ENABLED = _env_bool("UNIVERSAL_SCANNER_ENABLED", False)
 
 # ── Pair scanner — whole-board trading (daily-returns bot) ───────────
 # The bot scans ALL ~4000 Capital.com markets in one request every
