@@ -279,6 +279,18 @@ PULL_CONTINUATION_REENTRY = _env_bool("PULL_CONTINUATION_REENTRY", True)
 # if the closed trade was PROFITABLE. A losing flip close just goes flat and
 # waits for the next signal.
 PULL_REVERSE_ON_FLIP = _env_bool("PULL_REVERSE_ON_FLIP", True)
+# Liquidity intelligence (ENTRY FILTER ONLY — exits/risk untouched). The last
+# completed H1 candle (the signal candle) is a trap when it wicks through the
+# PREVIOUS completed H1 high/low and closes back inside that level:
+#   * failed sweep ABOVE the prior H1 high  -> buy stops taken, rejection ->
+#     new LONGS are skipped (that is the trapped side);
+#   * failed sweep BELOW the prior H1 low   -> sell stops taken, reclaim ->
+#     new SHORTS are skipped.
+# Entries on the opposite (reclaim/rejection) side are untouched. The wick and
+# close-back margins are in H1-ATR units so they scale per symbol.
+PULL_LIQUIDITY_FILTER_ENABLED = _env_bool("PULL_LIQUIDITY_FILTER_ENABLED", True)
+PULL_LIQ_SWEEP_ATR = _env_float("PULL_LIQ_SWEEP_ATR", 0.10)
+PULL_LIQ_RETAKE_ATR = _env_float("PULL_LIQ_RETAKE_ATR", 0.05)
 # Broker-side trailing stop (fixes the live fill-gap bleed). When enabled for a
 # symbol, the bot ratchets a real Capital.com stopLevel on each completed M5 bar
 # via modify_position() so the broker closes AT the engine's intended trail price

@@ -113,12 +113,16 @@ class Bot:
                         bigalign_mult=float(pp.get("bigalign_mult", 1.0)),
                         continuation_reentry=bool(getattr(cfg, "PULL_CONTINUATION_REENTRY", True)),
                         reverse_on_flip=bool(getattr(cfg, "PULL_REVERSE_ON_FLIP", True)),
+                        liquidity_filter=bool(getattr(cfg, "PULL_LIQUIDITY_FILTER_ENABLED", True)),
+                        liq_sweep_atr=float(getattr(cfg, "PULL_LIQ_SWEEP_ATR", 0.10)),
+                        liq_retake_atr=float(getattr(cfg, "PULL_LIQ_RETAKE_ATR", 0.05)),
                         disaster_reeval_atr=float(getattr(cfg, "PULL_DISASTER_REEVAL_ATR", 1.0)),
                     )
                     self.logger.info(
                         f"[{sym}] Pull scalper enabled (pull {pull_eng.pull_r}R "
                         f"trail {pull_eng.trail_r}R max_hold {pull_eng.max_hold_bars} "
-                        f"cost {pull_eng.round_trip_price:.2f})"
+                        f"cost {pull_eng.round_trip_price:.2f} "
+                        f"liq {'ON' if pull_eng.liquidity_filter else 'OFF'})"
                     )
                 except Exception as e:
                     self.logger.warning(f"[{sym}] Pull scalper init failed: {e}")
@@ -428,6 +432,9 @@ class Bot:
             bigalign_mult=float(pp.get("bigalign_mult", 1.0)),
             continuation_reentry=bool(getattr(cfg, "PULL_CONTINUATION_REENTRY", True)),
             reverse_on_flip=bool(getattr(cfg, "PULL_REVERSE_ON_FLIP", True)),
+            liquidity_filter=bool(getattr(cfg, "PULL_LIQUIDITY_FILTER_ENABLED", True)),
+            liq_sweep_atr=float(getattr(cfg, "PULL_LIQ_SWEEP_ATR", 0.10)),
+            liq_retake_atr=float(getattr(cfg, "PULL_LIQ_RETAKE_ATR", 0.05)),
             disaster_reeval_atr=float(getattr(cfg, "PULL_DISASTER_REEVAL_ATR", 1.0)),
         )
 

@@ -74,6 +74,9 @@ class PullPrevH1Scalper:
         bigalign_mult: float = 1.0,
         continuation_reentry: bool = True,
         reverse_on_flip: bool = True,
+        liquidity_filter: bool = False,
+        liq_sweep_atr: float = 0.10,
+        liq_retake_atr: float = 0.05,
         disaster_reeval_atr: float = 1.0,
     ):
         self.symbol = symbol
@@ -102,6 +105,12 @@ class PullPrevH1Scalper:
         # open the opposite side as soon as the close fills. A losing flip
         # close never reverses; it waits for the next signal.
         self.reverse_on_flip = bool(reverse_on_flip)
+        # Liquidity intelligence (ENTRY FILTER ONLY): skip entries on the side
+        # trapped by a failed sweep of the prior completed H1 high/low. Exits
+        # and risk management are untouched.
+        self.liquidity_filter = bool(liquidity_filter)
+        self.liq_sweep_atr = float(liq_sweep_atr)
+        self.liq_retake_atr = float(liq_retake_atr)
         # Immediate post-disaster re-evaluation: a sudden adverse LIVE move of
         # this many ATR from the last completed close is treated as the signal
         # changing with the market (used when the broker disaster stop fires).
@@ -138,6 +147,14 @@ class PullPrevH1Scalper:
         # cost > 0). Re-entry (continuation) and flip-reverse are allowed ONLY
         # after a profitable close; a losing close waits for the next signal.
         self._last_closed_profit = False
+
+        # Liquidity context: prior completed H1 high/low, and whether the last
+        # completed H1 (the signal candle) swept one of them and closed back
+        # inside (failed breakout / stop-run trap).
+        self._liq_ref_high = 0.0
+        self._liq_ref_low = 0.0
+        self._liq_sweep_high = False
+        self._liq_sweep_low = False
 
         # Daily guard state
         self._daily_r = 0.0
@@ -204,6 +221,28 @@ class PullPrevH1Scalper:
         row = completed.iloc[-1]
         self._h1dir = int(np.sign(float(row["close"]) - float(row["open"])))
         self._h1body = abs(float(row["close"]) - float(row["open"]))
+
+        # Liquidity intelligence: did the signal H1 candle (the last COMPLETED
+        # hour) sweep the PREVIOUS completed H1 high/low and close back inside?
+        # This is the failed-breakout / stop-run signature used to skip entries
+        # on the trapped side. Margins scale with H1-ATR.
+        prior = completed.iloc[-2] if len(completed) >= 2 else None
+        if prior is not None and self._atr > 0:
+            self._liq_ref_high = float(prior["high"])
+            self._liq_ref_low = float(prior["low"])
+            sweep = self.liq_sweep_atr * self._atr
+            retake = self.liq_retake_atr * self._atr
+            self._liq_sweep_high = (
+                float(row["high"]) >= self._liq_ref_high + sweep
+                and float(row["close"]) <= self._liq_ref_high - retake
+            )
+            self._liq_sweep_low = (
+                float(row["low"]) <= self._liq_ref_low - sweep
+                and float(row["close"]) >= self._liq_ref_low + retake
+            )
+        else:
+            self._liq_sweep_high = False
+            self._liq_sweep_low = False
 
     # ── warm-up ──────────────────────────────────────────────────────
 
@@ -329,6 +368,28 @@ class PullPrevH1Scalper:
             return False
         return True
 
+    def _liquidity_blocks(self, dirn: int) -> bool:
+        """True when ``dirn`` is the side trapped by a failed H1 liquidity sweep.
+
+        A failed sweep ABOVE the prior H1 high (bearish rejection) traps BUYers;
+        a failed sweep BELOW the prior H1 low (bullish reclaim) traps SELLers.
+        Only the trapped side is skipped — the reclaim/rejection side is allowed.
+        """
+        if not self.liquidity_filter:
+            return False
+        if dirn > 0 and self._liq_sweep_high:
+            return True
+        if dirn < 0 and self._liq_sweep_low:
+            return True
+        return False
+
+    def _liquidity_skip_msg(self, dirn: int, reason: str) -> str:
+        side = "BUY" if dirn > 0 else "SELL"
+        level = self._liq_ref_high if dirn > 0 else self._liq_ref_low
+        swept = "high" if dirn > 0 else "low"
+        return (f"skip {side} {reason}: liquidity trap — signal H1 swept prior "
+                f"{swept} {level:.2f} and closed back inside")
+
     def _evaluate_entry(self, ts: pd.Timestamp, bc: float):
         if self._atr <= 0 or self._h1dir == 0:
             return
@@ -350,6 +411,10 @@ class PullPrevH1Scalper:
             if retraced_to_entry:
                 reason = "continuation"
         if reason is None:
+            return
+        dirn = self._h1dir
+        if self._liquidity_blocks(dirn):
+            self._log(self._liquidity_skip_msg(dirn, reason))
             return
         if not self.can_trade:
             self._log(f"entry blocked by daily guard (daily_r={self._daily_r:+.3f})")
@@ -497,12 +562,16 @@ class PullPrevH1Scalper:
         if (self.reverse_on_flip and p.get("reason") == "signal_flip"
                 and self._last_closed_profit
                 and old_pos != 0 and self.can_trade):
-            self._pending = {
-                "type": "enter",
-                "direction": "BUY" if old_pos < 0 else "SELL",
-                "entry": px,
-                "reason": "reversal",
-            }
+            new_dir = 1 if old_pos < 0 else -1
+            if self._liquidity_blocks(new_dir):
+                self._log(self._liquidity_skip_msg(new_dir, "reversal"))
+            else:
+                self._pending = {
+                    "type": "enter",
+                    "direction": "BUY" if new_dir > 0 else "SELL",
+                    "entry": px,
+                    "reason": "reversal",
+                }
 
     def force_flat(self, exit_price: float = None) -> int:
         """Flatten WITHOUT requiring a pending exit action.

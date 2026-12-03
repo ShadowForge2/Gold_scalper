@@ -113,6 +113,12 @@ services:
         value: "true"
       - key: PULL_REVERSE_ON_FLIP
         value: "true"
+      - key: PULL_LIQUIDITY_FILTER_ENABLED
+        value: "true"
+      - key: PULL_LIQ_SWEEP_ATR
+        value: "0.10"
+      - key: PULL_LIQ_RETAKE_ATR
+        value: "0.05"
       - key: PULL_DISASTER_SL_MULT
         value: "5.0"
       - key: PULL_DISASTER_SL_REARM_ATR
