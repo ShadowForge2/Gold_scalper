@@ -280,7 +280,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             "pull_auto_tune_enabled": bool(getattr(cfg, "PULL_AUTO_TUNE_ENABLED", True)),
         }
 
-    @app.get("/health")
+    @app.api_route("/health", methods=["GET", "HEAD"])
     async def health():
         connected = bot.client is not None and bot.client.is_connected()
         db_connected = _db_ok()
