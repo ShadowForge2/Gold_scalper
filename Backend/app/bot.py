@@ -116,13 +116,16 @@ class Bot:
                         liquidity_filter=bool(getattr(cfg, "PULL_LIQUIDITY_FILTER_ENABLED", True)),
                         liq_sweep_atr=float(getattr(cfg, "PULL_LIQ_SWEEP_ATR", 0.10)),
                         liq_retake_atr=float(getattr(cfg, "PULL_LIQ_RETAKE_ATR", 0.05)),
+                        liq_reclaim_entry=bool(getattr(cfg, "PULL_LIQ_RECLAIM_ENTRY", True)),
+                        liq_reclaim_max_age=int(getattr(cfg, "PULL_LIQ_RECLAIM_MAX_AGE", 3)),
                         disaster_reeval_atr=float(getattr(cfg, "PULL_DISASTER_REEVAL_ATR", 1.0)),
                     )
                     self.logger.info(
                         f"[{sym}] Pull scalper enabled (pull {pull_eng.pull_r}R "
                         f"trail {pull_eng.trail_r}R max_hold {pull_eng.max_hold_bars} "
                         f"cost {pull_eng.round_trip_price:.2f} "
-                        f"liq {'ON' if pull_eng.liquidity_filter else 'OFF'})"
+                        f"liq {'ON' if pull_eng.liquidity_filter else 'OFF'} "
+                        f"reclaim={'ON' if pull_eng.liq_reclaim_entry else 'OFF'})"
                     )
                 except Exception as e:
                     self.logger.warning(f"[{sym}] Pull scalper init failed: {e}")
@@ -435,6 +438,8 @@ class Bot:
             liquidity_filter=bool(getattr(cfg, "PULL_LIQUIDITY_FILTER_ENABLED", True)),
             liq_sweep_atr=float(getattr(cfg, "PULL_LIQ_SWEEP_ATR", 0.10)),
             liq_retake_atr=float(getattr(cfg, "PULL_LIQ_RETAKE_ATR", 0.05)),
+            liq_reclaim_entry=bool(getattr(cfg, "PULL_LIQ_RECLAIM_ENTRY", True)),
+            liq_reclaim_max_age=int(getattr(cfg, "PULL_LIQ_RECLAIM_MAX_AGE", 3)),
             disaster_reeval_atr=float(getattr(cfg, "PULL_DISASTER_REEVAL_ATR", 1.0)),
         )
 

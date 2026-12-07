@@ -279,18 +279,18 @@ PULL_CONTINUATION_REENTRY = _env_bool("PULL_CONTINUATION_REENTRY", True)
 # if the closed trade was PROFITABLE. A losing flip close just goes flat and
 # waits for the next signal.
 PULL_REVERSE_ON_FLIP = _env_bool("PULL_REVERSE_ON_FLIP", True)
-# Liquidity intelligence (ENTRY FILTER ONLY — exits/risk untouched). The last
-# completed H1 candle (the signal candle) is a trap when it wicks through the
-# PREVIOUS completed H1 high/low and closes back inside that level:
-#   * failed sweep ABOVE the prior H1 high  -> buy stops taken, rejection ->
-#     new LONGS are skipped (that is the trapped side);
-#   * failed sweep BELOW the prior H1 low   -> sell stops taken, reclaim ->
-#     new SHORTS are skipped.
-# Entries on the opposite (reclaim/rejection) side are untouched. The wick and
-# close-back margins are in H1-ATR units so they scale per symbol.
+# Liquidity intelligence (ENTRY LAYER ONLY — exits/risk untouched). A dynamic,
+# continuous read of H1 liquidity: the PREVIOUS completed H1 high/low are the
+# obvious buy-side/sell-side pools. A signal H1 candle that wicks through a pool
+# and closes back inside is a failed sweep (trap) — the trapped side is skipped.
+# A completed M5 bar that sweeps a pool and CLOSES back inside is a reclaim;
+# when the reclaim aligns with H1 structure, the bot can enter at that reclaim
+# close (smarter entry point) instead of waiting for the generic pull.
 PULL_LIQUIDITY_FILTER_ENABLED = _env_bool("PULL_LIQUIDITY_FILTER_ENABLED", True)
 PULL_LIQ_SWEEP_ATR = _env_float("PULL_LIQ_SWEEP_ATR", 0.10)
 PULL_LIQ_RETAKE_ATR = _env_float("PULL_LIQ_RETAKE_ATR", 0.05)
+PULL_LIQ_RECLAIM_ENTRY = _env_bool("PULL_LIQ_RECLAIM_ENTRY", True)
+PULL_LIQ_RECLAIM_MAX_AGE = _env_int("PULL_LIQ_RECLAIM_MAX_AGE", 3)
 # Broker-side trailing stop (fixes the live fill-gap bleed). When enabled for a
 # symbol, the bot ratchets a real Capital.com stopLevel on each completed M5 bar
 # via modify_position() so the broker closes AT the engine's intended trail price
@@ -384,11 +384,9 @@ PULL_SYMBOL_DEFAULTS = {
 # rollover): stop NEW entries once the day's net R reaches the target (lock in
 # the day) or hits the max loss (stop the bleed). 0.0 = guard disabled. An open
 # position is never force-closed by these — only new entries are blocked.
-# PATTERN gate ("bigalign"). DISABLED 2026-10-12 per owner request (trade without
-# the H1-body alignment filter). The old "validated" WR/PF numbers for this gate
-# came from the look-ahead backtest and are invalid, so it is not re-enabled by
-# default. Set PULL_BIG_ALIGN_ENABLED=true to turn it back on.
-PULL_BIG_ALIGN_ENABLED = _env_bool("PULL_BIG_ALIGN_ENABLED", False)
+# PATTERN gate ("bigalign"): require a large H1 body aligned with the entry.
+# Owner re-enabled this as an entry-quality gate (pairs with liquidity context).
+PULL_BIG_ALIGN_ENABLED = _env_bool("PULL_BIG_ALIGN_ENABLED", True)
 # Pattern-recognition gate for the PullPrevH1 engine ("bigalign"): only take a
 # pull entry when the last completed H1 candle body is large AND aligned with
 # the entry. Backtest-validated (2022-2025, honest fills) to raise WR ~50->62%

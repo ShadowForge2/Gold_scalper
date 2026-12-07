@@ -119,6 +119,10 @@ services:
         value: "0.10"
       - key: PULL_LIQ_RETAKE_ATR
         value: "0.05"
+      - key: PULL_LIQ_RECLAIM_ENTRY
+        value: "true"
+      - key: PULL_LIQ_RECLAIM_MAX_AGE
+        value: "3"
       - key: PULL_DISASTER_SL_MULT
         value: "5.0"
       - key: PULL_DISASTER_SL_REARM_ATR
@@ -128,7 +132,7 @@ services:
       - key: PULL_DISASTER_REEVAL_ATR
         value: "1.0"
       - key: PULL_BIG_ALIGN_ENABLED
-        value: "false"
+        value: "true"
       - key: PULL_BIG_ALIGN_XAUUSD_MULT
         value: "1.0"
       - key: PULL_BIG_ALIGN_US100_MULT

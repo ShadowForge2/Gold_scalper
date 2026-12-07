@@ -77,6 +77,8 @@ class PullPrevH1Scalper:
         liquidity_filter: bool = False,
         liq_sweep_atr: float = 0.10,
         liq_retake_atr: float = 0.05,
+        liq_reclaim_entry: bool = True,
+        liq_reclaim_max_age: int = 3,
         disaster_reeval_atr: float = 1.0,
     ):
         self.symbol = symbol
@@ -105,12 +107,14 @@ class PullPrevH1Scalper:
         # open the opposite side as soon as the close fills. A losing flip
         # close never reverses; it waits for the next signal.
         self.reverse_on_flip = bool(reverse_on_flip)
-        # Liquidity intelligence (ENTRY FILTER ONLY): skip entries on the side
-        # trapped by a failed sweep of the prior completed H1 high/low. Exits
-        # and risk management are untouched.
+        # Liquidity intelligence (ENTRY LAYER ONLY — exits/risk untouched).
+        # Continuously reads H1 pools (prior H1 high/low) and M5 sweep+reclaim
+        # events to avoid trapped entries and to trigger reclaim-point entries.
         self.liquidity_filter = bool(liquidity_filter)
         self.liq_sweep_atr = float(liq_sweep_atr)
         self.liq_retake_atr = float(liq_retake_atr)
+        self.liq_reclaim_entry = bool(liq_reclaim_entry)
+        self.liq_reclaim_max_age = max(1, int(liq_reclaim_max_age))
         # Immediate post-disaster re-evaluation: a sudden adverse LIVE move of
         # this many ATR from the last completed close is treated as the signal
         # changing with the market (used when the broker disaster stop fires).
@@ -148,13 +152,18 @@ class PullPrevH1Scalper:
         # after a profitable close; a losing close waits for the next signal.
         self._last_closed_profit = False
 
-        # Liquidity context: prior completed H1 high/low, and whether the last
-        # completed H1 (the signal candle) swept one of them and closed back
-        # inside (failed breakout / stop-run trap).
+        # Liquidity context (dynamic): prior completed H1 high/low pools and the
+        # trap state of the last completed H1 signal candle.
         self._liq_ref_high = 0.0
         self._liq_ref_low = 0.0
         self._liq_sweep_high = False
         self._liq_sweep_low = False
+        # Live M5 reclaim signal: +1 = swept prior low then closed back above
+        # (bullish reclaim), -1 = swept prior high then closed back below.
+        self._liq_reclaim_dir = 0
+        self._liq_reclaim_close = 0.0
+        self._liq_reclaim_level = 0.0
+        self._liq_reclaim_age = 999
 
         # Daily guard state
         self._daily_r = 0.0
@@ -326,6 +335,7 @@ class PullPrevH1Scalper:
         for ts, row in new.iterrows():
             bc = float(row["close"])
             self._refresh_context(ts)
+            self._update_liquidity_reclaim(row)
             self._c5.append(bc)
             self._c5_ts.append(ts)
             if len(self._c5) > 5:
@@ -390,10 +400,44 @@ class PullPrevH1Scalper:
         return (f"skip {side} {reason}: liquidity trap — signal H1 swept prior "
                 f"{swept} {level:.2f} and closed back inside")
 
+    def _update_liquidity_reclaim(self, row: pd.DataFrame) -> None:
+        """Detect a completed M5 sweep+reclaim of a prior-H1 pool.
+
+        Bullish reclaim: wick below prior H1 low, close back above it (sell-side
+        liquidity taken, price reclaimed) while H1 structure is up.
+        Bearish reclaim is the mirror. Stored as a short-lived context signal so
+        entry can fire at the reclaim point.
+        """
+        if not self.liquidity_filter or self._atr <= 0:
+            return
+        self._liq_reclaim_age += 1
+        hi = float(row["high"])
+        lo = float(row["low"])
+        cl = float(row["close"])
+        sweep = self.liq_sweep_atr * self._atr
+        retake = self.liq_retake_atr * self._atr
+        # Bullish reclaim: took sell-side liquidity below prior H1 low, closed back above.
+        if (self._liq_ref_low > 0 and lo <= self._liq_ref_low - sweep
+                and cl >= self._liq_ref_low + retake):
+            self._liq_reclaim_dir = 1
+            self._liq_reclaim_close = cl
+            self._liq_reclaim_level = self._liq_ref_low
+            self._liq_reclaim_age = 0
+            self._log(f"liq reclaim BUY: swept low {self._liq_ref_low:.2f}, reclaimed close {cl:.2f}")
+        # Bearish reclaim: took buy-side liquidity above prior H1 high, closed back below.
+        elif (self._liq_ref_high > 0 and hi >= self._liq_ref_high + sweep
+                and cl <= self._liq_ref_high - retake):
+            self._liq_reclaim_dir = -1
+            self._liq_reclaim_close = cl
+            self._liq_reclaim_level = self._liq_ref_high
+            self._liq_reclaim_age = 0
+            self._log(f"liq reclaim SELL: swept high {self._liq_ref_high:.2f}, reclaimed close {cl:.2f}")
+
     def _evaluate_entry(self, ts: pd.Timestamp, bc: float):
         if self._atr <= 0 or self._h1dir == 0:
             return
         reason = None
+        entry_px = bc
         if self._pull_setup_fires(self._h1dir):
             reason = "pull"
         # Continuation re-entry ("buy more"): the previous trade has already
@@ -410,6 +454,16 @@ class PullPrevH1Scalper:
                                  or (self._h1dir < 0 and bc >= self._last_closed_entry))
             if retraced_to_entry:
                 reason = "continuation"
+        # Liquidity reclaim entry: a recent M5 bar swept a prior-H1 pool and
+        # reclaimed it, aligned with H1 structure. Enter at the reclaim close
+        # (contextual, smarter point) instead of waiting for the generic pull.
+        elif (self.liq_reclaim_entry and self._liq_reclaim_dir == self._h1dir
+                and self._liq_reclaim_age <= self.liq_reclaim_max_age
+                and self._liq_reclaim_close > 0):
+            bigalign_ok = (not self.bigalign_enabled) or (self._h1body >= self.bigalign_mult * self._atr)
+            if bigalign_ok:
+                reason = "liq_reclaim"
+                entry_px = float(self._liq_reclaim_close)
         if reason is None:
             return
         dirn = self._h1dir
@@ -422,7 +476,7 @@ class PullPrevH1Scalper:
         self._pending = {
             "type": "enter",
             "direction": "BUY" if self._h1dir > 0 else "SELL",
-            "entry": bc,
+            "entry": entry_px,
             "reason": reason,
         }
 
@@ -448,8 +502,12 @@ class PullPrevH1Scalper:
         elif self._h1dir == -dirn and self._pull_setup_fires(self._h1dir):
             # Closing opportunity: the trend has flipped against the position
             # and the SAME pull-into-H1 trigger that opens trades now fires in
-            # the opposite direction. No arbitrary stop — the signal closes.
-            self._pending = {"type": "exit", "reason": "signal_flip", "price": bc}
+            # the opposite direction. Liquidity context can veto a binary/chop
+            # flip when the flip side is a trapped sweep (not a real reversal).
+            if self._liquidity_blocks(self._h1dir):
+                self._log(self._liquidity_skip_msg(self._h1dir, "flip-close") + " — holding")
+            else:
+                self._pending = {"type": "exit", "reason": "signal_flip", "price": bc}
         elif self.max_hold_bars > 0 and self._hold >= self.max_hold_bars:
             self._pending = {"type": "exit", "reason": "max_hold", "price": bc}
 
