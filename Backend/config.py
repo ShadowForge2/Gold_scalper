@@ -484,8 +484,8 @@ SCANNER_PULL_R = _env_float("SCANNER_PULL_R", 0.30)
 SCANNER_TRAIL_R = _env_float("SCANNER_TRAIL_R", 0.35)
 SCANNER_MAX_HOLD = _env_int("SCANNER_MAX_HOLD", 12)
 
-# MaxelPay
-MAXELPAY_API_KEY = _env_str("MAXELPAY_API_KEY", "")
+# App API auth (protects backend from unauthorized writes)
+APP_API_KEY = _env_str("APP_API_KEY", "")
 
 # USD to NGN exchange rate for Paystack payments
 USD_TO_NGN_RATE = _env_float("USD_TO_NGN_RATE", 1500.0)

@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     password TEXT NOT NULL,
     demo INTEGER NOT NULL DEFAULT 1,
     active INTEGER NOT NULL DEFAULT 0,
+    account_id TEXT,
     PRIMARY KEY (device_id, identifier)
 )
 """
@@ -258,3 +259,27 @@ async def init_db():
             await database.execute(f"ALTER TABLE accounts ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
         except Exception:
             pass
+    try:
+        await database.execute("ALTER TABLE accounts ADD COLUMN account_id TEXT")
+    except Exception:
+        pass
+    try:
+        await database.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_account_id ON accounts(account_id)")
+    except Exception:
+        pass
+    try:
+        await database.execute("CREATE INDEX IF NOT EXISTS idx_accounts_identifier ON accounts(identifier)")
+    except Exception:
+        pass
+    try:
+        await database.execute("ALTER TABLE accounts ADD COLUMN account_id TEXT")
+    except Exception:
+        pass
+    try:
+        await database.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_account_id ON accounts(account_id)")
+    except Exception:
+        pass
+    try:
+        await database.execute("CREATE INDEX IF NOT EXISTS idx_accounts_identifier ON accounts(identifier)")
+    except Exception:
+        pass

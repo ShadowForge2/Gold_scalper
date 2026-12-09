@@ -1,8 +1,9 @@
-import hashlib
+﻿import hashlib
 import hmac
 import json
 import logging
 import os
+import secrets
 import time
 import uuid
 from datetime import datetime, timedelta
@@ -16,8 +17,6 @@ from app import email_service
 logger = logging.getLogger("GoldScalper")
 
 PAYSTACK_SECRET = os.getenv("PAYSTACK_SECRET_KEY", "")
-MAXELPAY_API_KEY = os.getenv("MAXELPAY_API_KEY", "")
-MAXELPAY_BASE = "https://api.maxelpay.com/api/v1"
 
 _firebase_app = None
 
@@ -84,7 +83,7 @@ async def _send_fcm_push(identifier: str, title: str, body: str, data: Optional[
         logger.debug("FCM push failed: %s", e)
 
 
-# ── Device tracking (async DB) ──────────────────────────────────
+# ΓöÇΓöÇ Device tracking (async DB) ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
 _device_cache: Dict[str, Dict] = {}
 _device_cache_ts: Dict[str, float] = {}
@@ -140,20 +139,50 @@ async def get_accounts(device_id: str) -> List[Dict]:
     rows = await db_mod.fetch_all(
         "SELECT * FROM accounts WHERE device_id = :did", {"did": device_id}
     )
-    return [dict(r) for r in rows]
+    out = [dict(r) for r in rows]
+    for a in out:
+        if not a.get("account_id") and a.get("identifier"):
+            aid = await ensure_account_id(a["identifier"], device_id=device_id)
+            if aid:
+                a["account_id"] = aid
+    return out
 
 
 async def add_account(device_id: str, api_key: str, identifier: str, password: str, demo: bool = True) -> bool:
     _device_cache.pop(device_id, None)
+    ident = (identifier or "").strip().lower()
     await ensure_device(device_id)
-    await db_mod.execute(
-        """INSERT INTO accounts (device_id, api_key, identifier, password, demo)
-           VALUES (:did, :ak, :id, :pw, :dm)
-           ON CONFLICT (device_id, identifier)
-           DO UPDATE SET api_key = :ak2, password = :pw2, demo = :dm2""",
-        {"did": device_id, "ak": api_key, "id": identifier, "pw": password, "dm": int(demo),
-         "ak2": api_key, "pw2": password, "dm2": int(demo)},
+    # Tie account identity to email (identifier), not device.
+    existing = await db_mod.fetch_one(
+        "SELECT device_id, account_id FROM accounts WHERE identifier = :id LIMIT 1",
+        {"id": ident},
     )
+    account_id = (existing.get("account_id") if existing else None) or None
+    if not account_id:
+        for _ in range(20):
+            candidate = generate_account_id()
+            exists = await db_mod.fetch_one("SELECT 1 FROM accounts WHERE account_id = :aid LIMIT 1", {"aid": candidate})
+            if not exists:
+                account_id = candidate
+                break
+    if existing:
+        old_did = existing["device_id"]
+        _device_cache.pop(old_did, None)
+        # Move/update the email-owned account to this device session.
+        await db_mod.execute(
+            """UPDATE accounts
+               SET device_id = :did, api_key = :ak, password = :pw, demo = :dm,
+                   account_id = COALESCE(account_id, :aid)
+               WHERE identifier = :id""",
+            {"did": device_id, "ak": api_key, "pw": password, "dm": int(demo), "aid": account_id, "id": ident},
+        )
+    else:
+        await db_mod.execute(
+            """INSERT INTO accounts (device_id, api_key, identifier, password, demo, account_id)
+               VALUES (:did, :ak, :id, :pw, :dm, :aid)""",
+            {"did": device_id, "ak": api_key, "id": ident, "pw": password, "dm": int(demo), "aid": account_id},
+        )
+    await ensure_account_id(ident, device_id=device_id)
     return True
 
 
@@ -182,15 +211,15 @@ async def set_account_active(identifier: str, active: bool):
 
 async def get_account_by_identifier(identifier: str) -> Optional[Dict]:
     row = await db_mod.fetch_one(
-        "SELECT api_key, identifier, password, demo, active FROM accounts WHERE identifier = :id LIMIT 1",
-        {"id": identifier},
+        "SELECT api_key, identifier, password, demo, active, account_id FROM accounts WHERE identifier = :id LIMIT 1",
+        {"id": (identifier or "").strip().lower()},
     )
     return dict(row) if row else None
 
 
 async def get_active_accounts() -> List[Dict]:
     rows = await db_mod.fetch_all(
-        """SELECT DISTINCT identifier, api_key, password, demo
+        """SELECT DISTINCT identifier, api_key, password, demo, account_id
            FROM accounts WHERE active = 1"""
     )
     return [dict(r) for r in rows]
@@ -225,8 +254,8 @@ async def restore_device_by_capital_id(identifier: str, new_device_id: str) -> O
         )
     else:
         await db_mod.execute(
-            """INSERT INTO accounts (device_id, api_key, identifier, password, demo, active)
-               SELECT :ndid, api_key, identifier, password, demo, active FROM accounts
+            """INSERT INTO accounts (device_id, api_key, identifier, password, demo, active, account_id)
+               SELECT :ndid, api_key, identifier, password, demo, active, account_id FROM accounts
                WHERE device_id = :odid AND identifier NOT IN (
                    SELECT identifier FROM accounts WHERE device_id = :ndid2
                )""",
@@ -238,7 +267,7 @@ async def restore_device_by_capital_id(identifier: str, new_device_id: str) -> O
     return await get_device(new_device_id)
 
 
-# ── Subscription / Trial / 30-Day Profit Tracking ─────────────────
+# ΓöÇΓöÇ Subscription / Trial / 30-Day Profit Tracking ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
 PERIOD_DAYS = 30
 
@@ -340,7 +369,7 @@ def _ensure_current_period(record: Dict, current_balance: float):
 async def start_trial(identifier: str, balance: float) -> bool:
     """Create the 30-day trial record if none exists. Returns True when a new
     trial was actually created (callers decide whether to send the welcome
-    email — the trial only begins when the user explicitly starts the bot)."""
+    email ΓÇö the trial only begins when the user explicitly starts the bot)."""
     existing = await _get_sub_record(identifier)
     if existing:
         return False
@@ -471,7 +500,7 @@ async def can_start_live(identifier: str, current_balance: float = 0.0) -> bool:
     return sub["can_trade"]
 
 
-# ── Paystack ──────────────────────────────────────────────────────
+# ΓöÇΓöÇ Paystack ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
 PAYSTACK_BASE = "https://api.paystack.co"
 
@@ -571,248 +600,42 @@ async def process_paystack_webhook(event: str, data: dict) -> bool:
     return result is not None and "error" not in result
 
 
-# ── MaxelPay ─────────────────────────────────────────────────────
-
-_maxelpay_orders: dict = {}
-
-
-async def _maxelpay_register_order(order_id: str, identifier: str):
-    _maxelpay_orders[order_id] = identifier
-    try:
-        await db_mod.execute(
-            "INSERT INTO pending_orders (order_id, identifier, gateway, created_at) "
-            "VALUES (:oid, :ident, 'maxelpay', :ca) "
-            "ON CONFLICT (order_id) DO NOTHING",
-            {"oid": order_id, "ident": identifier, "ca": datetime.utcnow().isoformat()},
-        )
-    except Exception:
-        pass
+ACCOUNT_ID_PREFIX = "QFX"
+ACCOUNT_ID_DIGITS = 11
 
 
-async def _maxelpay_get_identifier(order_id: str) -> str:
-    ident = _maxelpay_orders.get(order_id, "")
+def generate_account_id() -> str:
+    return f"{ACCOUNT_ID_PREFIX}{secrets.randbelow(10 ** ACCOUNT_ID_DIGITS):0{ACCOUNT_ID_DIGITS}d}"
+
+
+async def ensure_account_id(identifier: str, device_id: Optional[str] = None) -> Optional[str]:
+    ident = (identifier or "").strip().lower()
     if not ident:
-        try:
-            row = await db_mod.fetch_one(
-                "SELECT identifier FROM pending_orders WHERE order_id = :oid",
-                {"oid": order_id},
-            )
-            if row:
-                ident = row["identifier"]
-        except Exception:
-            pass
-    return ident
-
-
-async def _is_payment_processed(ref_key: str) -> bool:
-    try:
-        row = await db_mod.fetch_one(
-            "SELECT 1 FROM processed_payments WHERE ref_key = :rk", {"rk": ref_key}
-        )
-        return row is not None
-    except Exception:
-        return False
-
-
-async def _mark_payment_processed(ref_key: str, identifier: str, gateway: str, amount: float):
-    try:
-        await db_mod.execute(
-            "INSERT INTO processed_payments (ref_key, identifier, gateway, amount, processed_at) "
-            "VALUES (:rk, :ident, :gw, :amt, :pa) "
-            "ON CONFLICT (ref_key) DO NOTHING",
-            {"rk": ref_key, "ident": identifier, "gw": gateway, "amt": amount, "pa": datetime.utcnow().isoformat()},
-        )
-    except Exception:
-        pass
-
-
-def _maxelpay_headers() -> Dict:
-    return {
-        "X-API-KEY": MAXELPAY_API_KEY,
-        "Content-Type": "application/json",
-    }
-
-
-def verify_maxelpay_webhook(body: bytes, signature: str) -> bool:
-    if not MAXELPAY_API_KEY or not signature:
-        return False
-    key = MAXELPAY_API_KEY.encode()
-    # Try compact-normalized (matches Node.js JSON.stringify())
-    try:
-        normalized = json.dumps(json.loads(body), separators=(',', ':'), ensure_ascii=True)
-        expected = hmac.new(key, normalized.encode(), hashlib.sha256).hexdigest()
-        if hmac.compare_digest(expected, signature):
-            return True
-    except Exception:
-        pass
-    # Fallback: raw body in case MaxelPay signs the exact HTTP body
-    try:
-        expected = hmac.new(key, body, hashlib.sha256).hexdigest()
-        if hmac.compare_digest(expected, signature):
-            return True
-    except Exception:
-        pass
-    return False
-
-
-async def create_maxelpay_payment(amount_usd: float, order_id: str, description: str = "",
-                                   success_url: str = "", cancel_url: str = "",
-                                   callback_url: str = "") -> Optional[Dict]:
-    if not MAXELPAY_API_KEY:
         return None
-    try:
-        payload = {
-            "orderId": order_id,
-            "amount": amount_usd,
-            "currency": "USD",
-            "description": description or f"Gold Scalper subscription payment",
-            "successUrl": success_url or "https://gold-scalper-qyhg.onrender.com/api/payment/maxelpay/success",
-            "cancelUrl": cancel_url or "https://gold-scalper-qyhg.onrender.com/api/payment/maxelpay/cancel",
-            "callbackUrl": callback_url or "https://gold-scalper-qyhg.onrender.com/api/payment/maxelpay/callback",
-        }
-        headers = _maxelpay_headers()
-        async with httpx.AsyncClient(timeout=15) as client:
-            r = await client.post(f"{MAXELPAY_BASE}/payments/sessions", headers=headers, json=payload)
-        if r.is_success:
-            return r.json()
-    except Exception:
-        pass
-    return None
-
-
-async def process_maxelpay_callback(order_id: str, status: str, amount: float) -> bool:
-    ref_key = f"maxelpay_{order_id}"
-    if await _is_payment_processed(ref_key):
-        return False
-    ident = await _maxelpay_get_identifier(order_id)
-    if not ident:
-        return False
-    if status != "paid":
-        return False
-    record = await _get_sub_record(ident)
-    if not record:
-        logger.warning("MaxelPay callback: no subscription record for %s (order %s), payment $%.2f dropped", ident, order_id, amount)
-        return True
-    record["paid_amount"] = record.get("paid_amount", 0) + amount
-    record["subscribed"] = True
-    existing_end = record.get("subscription_end")
-    if existing_end and datetime.fromisoformat(existing_end) > datetime.utcnow():
-        record["subscription_end"] = (datetime.fromisoformat(existing_end) + timedelta(days=30)).isoformat()
-    else:
-        record["subscription_end"] = (datetime.utcnow() + timedelta(days=30)).isoformat()
-    remaining = amount
-    for p in record.get("monthly_periods", []):
-        if not p.get("fee_paid") and p.get("fee_15pct", 0) > 0:
-            if remaining >= p["fee_15pct"]:
-                p["fee_paid"] = True
-                p["paid_at"] = datetime.utcnow().isoformat()
-                remaining -= p["fee_15pct"]
-            else:
-                break
-    await _save_sub_record(record)
-    await _mark_payment_processed(ref_key, ident, "maxelpay", amount)
-    try:
-        await email_service.email_billing_payment_received(
-            ident, amount, record.get("subscription_end") or "")
-    except Exception as e:
-        logger.debug("Payment email (maxelpay) failed: %s", e)
-    return True
-
-
-# ── Notifications ────────────────────────────────────────────────
-
-_main_loop = None
-
-def set_main_loop(loop):
-    global _main_loop
-    _main_loop = loop
-
-
-def _schedule_on_main(coro):
-    """Schedule a coroutine on the main event loop (for cross-thread DB access)."""
-    import asyncio
-    loop = _main_loop
-    if loop is None or loop.is_closed():
-        return
-    try:
-        running_loop = asyncio.get_running_loop()
-    except RuntimeError:
-        running_loop = None
-    if running_loop is loop:
-        return None
-    return asyncio.run_coroutine_threadsafe(coro, loop)
-
-
-async def create_notification(identifier: str, ntype: str, title: str, message: str, data: Optional[Dict] = None):
-    import asyncio
-    nid = uuid.uuid4().hex
-    values = {
-        "nid": nid,
-        "ident": identifier,
-        "type": ntype,
-        "title": title,
-        "msg": message,
-        "data": json.dumps(data) if data else None,
-        "ca": datetime.utcnow().isoformat(),
-    }
-    sql = """INSERT INTO notifications (id, identifier, type, title, message, data, created_at)
-             VALUES (:nid, :ident, :type, :title, :msg, :data, :ca)"""
-    try:
-        future = _schedule_on_main(db_mod.execute(sql, values))
-        if future is not None:
-            await asyncio.wrap_future(future)
-        else:
-            await db_mod.execute(sql, values)
-    except Exception as e:
-        logger.warning("DB notification insert failed: %s", e)
-
-    # User email prefs gate both channels: allow_push controls FCM, and
-    # transactional types (trade + news) are mirrored to email when allowed.
-    try:
-        prefs = await email_service.get_email_prefs(identifier)
-    except Exception:
-        prefs = {}
-    if prefs.get("allow_push", True):
-        try:
-            future = _schedule_on_main(_send_fcm_push(identifier, title, message, data))
-            if future is None:
-                asyncio.create_task(_send_fcm_push(identifier, title, message, data))
-        except Exception:
-            pass
-    if ntype in ("trade_open", "trade_close", "news_alert"):
-        try:
-            await email_service.email_trade_alert(identifier, title, message)
-        except Exception as e:
-            logger.debug("Email trade alert mirror failed: %s", e)
-
-
-async def get_notifications(identifier: str, limit: int = 50) -> List[Dict]:
-    rows = await db_mod.fetch_all(
-        """SELECT id, type, title, message, data, is_read, created_at
-           FROM notifications WHERE identifier = :ident
-           ORDER BY created_at DESC LIMIT :lim""",
-        {"ident": identifier, "lim": limit},
-    )
-    return [dict(r) for r in rows]
-
-
-async def mark_notification_read(notification_id: str):
-    await db_mod.execute(
-        "UPDATE notifications SET is_read = 1 WHERE id = :id",
-        {"id": notification_id},
-    )
-
-
-async def mark_all_notifications_read(identifier: str):
-    await db_mod.execute(
-        "UPDATE notifications SET is_read = 1 WHERE identifier = :ident AND is_read = 0",
-        {"ident": identifier},
-    )
-
-
-async def get_unread_notification_count(identifier: str) -> int:
+    params = {"id": ident}
+    where = "identifier = :id"
+    if device_id:
+        params["did"] = device_id
+        where += " AND device_id = :did"
     row = await db_mod.fetch_one(
-        "SELECT COUNT(*) as cnt FROM notifications WHERE identifier = :ident AND is_read = 0",
-        {"ident": identifier},
+        f"SELECT account_id FROM accounts WHERE {where} AND account_id IS NOT NULL AND account_id != '' LIMIT 1",
+        params,
     )
-    return row["cnt"] if row else 0
+    if row and row.get("account_id"):
+        return str(row["account_id"])
+    for _ in range(20):
+        candidate = generate_account_id()
+        exists = await db_mod.fetch_one("SELECT 1 FROM accounts WHERE account_id = :aid LIMIT 1", {"aid": candidate})
+        if exists:
+            continue
+        await db_mod.execute(
+            f"UPDATE accounts SET account_id = :aid WHERE {where} AND (account_id IS NULL OR account_id = '')",
+            {**params, "aid": candidate},
+        )
+        row2 = await db_mod.fetch_one(
+            f"SELECT account_id FROM accounts WHERE {where} AND account_id = :aid LIMIT 1",
+            {**params, "aid": candidate},
+        )
+        if row2 and row2.get("account_id"):
+            return str(row2["account_id"])
+    return None

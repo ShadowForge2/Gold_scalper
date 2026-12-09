@@ -24,9 +24,6 @@ from app.subscription import (
     start_trial, get_subscription,
     can_start_live, initialize_payment, verify_payment,
     verify_paystack_webhook, process_paystack_webhook,
-    create_maxelpay_payment, process_maxelpay_callback,
-    verify_maxelpay_webhook,
-    _maxelpay_register_order, _maxelpay_get_identifier,
     get_notifications, get_unread_notification_count,
     mark_notification_read, mark_all_notifications_read,
     create_notification,
@@ -229,7 +226,10 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         "http://localhost:9090", "http://127.0.0.1:9090",
         "http://localhost:9091", "http://127.0.0.1:9091",
         "http://localhost:9092", "http://127.0.0.1:9092",
-        "https://gold-scalper-qyhg.onrender.com", "https://gold-scalper.onrender.com",
+        "https://quantorafx-scalping-machine.onrender.com",
+        "https://gold-scalper-22xr.onrender.com",
+        "https://gold-scalper-qyhg.onrender.com",
+        "https://gold-scalper.onrender.com",
     ]
     app.add_middleware(
         CORSMiddleware,
@@ -238,6 +238,35 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    _public_write_paths = {
+        "/api/payment/paystack/webhook",
+    }
+    _public_read_prefixes = ("/health", "/static")
+    _public_read_exact = {"/", "/api/config", "/api/deploy/check"}
+
+    @app.middleware("http")
+    async def require_app_key(request: Request, call_next):
+        path = request.url.path.rstrip("/") or "/"
+        method = request.method.upper()
+        if method in ("GET", "HEAD", "OPTIONS"):
+            if path in _public_read_exact or path.startswith(_public_read_prefixes):
+                return await call_next(request)
+        if method == "OPTIONS":
+            return await call_next(request)
+        if path in _public_write_paths:
+            return await call_next(request)
+        if not cfg.APP_API_KEY:
+            return JSONResponse(status_code=503, content={"error": "Server auth not configured"})
+        provided = request.headers.get("X-App-Key") or ""
+        if not provided:
+            auth = request.headers.get("Authorization", "")
+            if auth.lower().startswith("bearer "):
+                provided = auth[7:].strip()
+        if provided != cfg.APP_API_KEY:
+            return JSONResponse(status_code=401, content={"error": "Unauthorized"})
+        return await call_next(request)
+
 
     _static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
     if os.path.isdir(_static_dir):
@@ -1185,202 +1214,6 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 await _restore_bot_after_payment(ident)
         return {"ok": ok}
 
-    # ── MaxelPay ──────────────────────────────────────────────────
-    @app.post("/api/payment/maxelpay/init")
-    async def maxelpay_init(data: dict, device_id: str = Header(None, alias="X-Device-Id")):
-        if not _db_ok():
-            return _no_db()
-        did = device_id or "unknown"
-        dev = await get_device(did)
-        if not dev or not dev.get("accounts"):
-            return JSONResponse(status_code=400, content={"error": "No accounts found"})
-        ident = dev["accounts"][0]["identifier"]
-        bal = 0.0
-        if bot_pool:
-            state = bot_pool.get_state(ident)
-            if state and state.get("account") and not state["account"].get("error"):
-                bal = state["account"].get("balance", 0)
-        sub = await get_subscription(ident, bal)
-        due = sub.get("unpaid_fees", sub.get("due_amount", 0))
-        try:
-            amount = float(data.get("amount", due))
-        except (ValueError, TypeError):
-            amount = due
-        amount = max(amount, due, 1.0)
-        order_id = f"maxel_{uuid.uuid4().hex[:16]}"
-        await _maxelpay_register_order(order_id, ident)
-        result = await create_maxelpay_payment(
-            amount_usd=amount, order_id=order_id,
-            description=f"Gold Scalper subscription payment - {ident}",
-        )
-        if result is None:
-            return JSONResponse(status_code=500, content={"error": "MaxelPay payment gateway error"})
-        if bot_pool:
-            bot_pool.add_log(ident, f"MaxelPay payment of ${amount:.2f} created", "INFO")
-        checkout_url = (
-            result.get("data", {}).get("paymentUrl") or
-            result.get("paymentUrl") or
-            result.get("url") or
-            ""
-        )
-        return {
-            "order_id": order_id,
-            "amount": amount,
-            "payment_url": checkout_url,
-        }
-
-    @app.post("/api/payment/maxelpay/callback")
-    async def maxelpay_callback(request: Request):
-        body = await request.body()
-        signature = request.headers.get("X-MaxelPay-Signature", "")
-        if not verify_maxelpay_webhook(body, signature):
-            return JSONResponse(status_code=401, content={"ok": False, "error": "invalid signature"})
-        data = json.loads(body)
-        event = data.get("event", "")
-        payload = data.get("data", {})
-        order_id = payload.get("orderId", "")
-        status = payload.get("status", "")
-        if not order_id or not event:
-            return {"ok": False}
-        if event == "payment.completed":
-            try:
-                amount = float(payload.get("totalPaidUsd", payload.get("amount", 0)))
-            except (ValueError, TypeError):
-                amount = 0
-            ok = await process_maxelpay_callback(order_id, status, amount)
-            if ok and bot_pool:
-                ident = await _maxelpay_get_identifier(order_id)
-                if ident:
-                    bot_pool.add_log(ident, f"MaxelPay payment of ${amount:.2f} verified. Subscription active.", "INFO")
-                    await _restore_bot_after_payment(ident)
-        return {"ok": True}
-
-    # ── Email / Notification Preferences ────────────────────────────
-    @app.get("/api/device/email/status")
-    async def device_email_status(request: Request, device_id: str = Header(None, alias="X-Device-Id")):
-        cached = await _poll_check(request, device_id)
-        if cached is not None:
-            return cached
-        if not _db_ok():
-            return _no_db()
-        did = device_id or "unknown"
-        dev = await get_device(did)
-        if not dev or not dev.get("accounts"):
-            result = {
-                "configured": False,
-                "email": None,
-                "allow_email": False,
-                "allow_push": True,
-                "allow_marketing": False,
-                "is_new": True,
-            }
-            _poll_store(_poll_rate_key(request, device_id), result)
-            return result
-        ident = dev["accounts"][0]["identifier"]
-        prefs = await email_service.get_email_prefs(ident)
-        result = {
-            "configured": email_service.email_configured(),
-            "email": ident,
-            "allow_email": prefs["allow_email"],
-            "allow_push": prefs["allow_push"],
-            "allow_marketing": prefs["allow_marketing"],
-            "is_new": prefs.get("updated_at") is None,
-        }
-        _poll_store(_poll_rate_key(request, device_id), result)
-        return result
-
-    @app.post("/api/device/email/prefs")
-    async def device_email_prefs(data: EmailPrefsRequest, device_id: str = Header(None, alias="X-Device-Id")):
-        if not _db_ok():
-            return _no_db()
-        did = device_id or "unknown"
-        dev = await get_device(did)
-        if not dev or not dev.get("accounts"):
-            return JSONResponse(status_code=400, content={"error": "No accounts found"})
-        ident = dev["accounts"][0]["identifier"]
-        await email_service.set_email_prefs(
-            ident,
-            allow_email=data.allow_email,
-            allow_push=data.allow_push,
-            allow_marketing=data.allow_marketing,
-        )
-        if data.send_welcome and data.allow_email:
-            try:
-                sub = await get_subscription(ident)
-                if sub.get("trial_active") or sub.get("trial_end"):
-                    _fire_async(email_service.email_billing_welcome(ident, sub.get("trial_end") or ""))
-            except Exception as e:
-                logger.debug("Welcome email on consent failed: %s", e)
-        return {
-            "success": True,
-            "email": ident,
-            "allow_email": data.allow_email,
-            "allow_push": data.allow_push,
-            "allow_marketing": data.allow_marketing,
-        }
-
-    # ── Notifications ──────────────────────────────────────────────
-    @app.get("/api/device/notifications")
-    async def device_notifications(request: Request, device_id: str = Header(None, alias="X-Device-Id")):
-        cached = await _poll_check(request, device_id)
-        if cached is not None:
-            return cached
-        if not _db_ok():
-            return _no_db()
-        did = device_id or "unknown"
-        dev = await get_device(did)
-        if not dev or not dev.get("accounts"):
-            result = {"notifications": [], "unread_count": 0}
-            _poll_store(_poll_rate_key(request, device_id), result)
-            return result
-        all_notifs = []
-        total_unread = 0
-        seen = set()
-        for acct in dev["accounts"]:
-            ident = acct["identifier"]
-            for n in await get_notifications(ident):
-                if n["id"] not in seen:
-                    seen.add(n["id"])
-                    all_notifs.append(n)
-            total_unread += await get_unread_notification_count(ident)
-        all_notifs.sort(key=lambda n: n.get("created_at") or "", reverse=True)
-        result = {"notifications": all_notifs[:50], "unread_count": total_unread}
-        _poll_store(_poll_rate_key(request, device_id), result)
-        return result
-
-    @app.post("/api/device/notifications/mark-read")
-    async def device_notifications_mark_read(data: dict, device_id: str = Header(None, alias="X-Device-Id")):
-        if not _db_ok():
-            return _no_db()
-        did = device_id or "unknown"
-        dev = await get_device(did)
-        if not dev or not dev.get("accounts"):
-            return {"success": False}
-        nid = data.get("id")
-        if nid:
-            await mark_notification_read(nid)
-        else:
-            for acct in dev["accounts"]:
-                await mark_all_notifications_read(acct["identifier"])
-        return {"success": True}
-
-    @app.post("/api/device/fcm-token")
-    async def device_fcm_token(data: dict, device_id: str = Header(None, alias="X-Device-Id")):
-        if not _db_ok():
-            return _no_db()
-        did = device_id or "unknown"
-        token = data.get("fcm_token", "")
-        if not token:
-            return {"success": False}
-        from datetime import datetime
-        from app import database as db_mod
-        await db_mod.execute(
-            """INSERT INTO fcm_tokens (device_id, fcm_token, updated_at)
-               VALUES (:did, :token, :ua)
-               ON CONFLICT (device_id) DO UPDATE SET fcm_token = :token, updated_at = :ua""",
-            {"did": did, "token": token, "ua": datetime.utcnow().isoformat()},
-        )
-        return {"success": True}
 
     # ── Deploy safety check ─────────────────────────────────────
     @app.get("/api/deploy/check")
