@@ -603,6 +603,322 @@ async def process_paystack_webhook(event: str, data: dict) -> bool:
 
 
 
+
+async def _send_fcm_push(identifier: str, title: str, body: str, data: Optional[Dict] = None):
+    try:
+        app = _get_firebase_app()
+        if app is None:
+            return
+        from firebase_admin import messaging as fcm
+        rows = await db_mod.fetch_all(
+            """SELECT f.fcm_token FROM fcm_tokens f
+               JOIN accounts a ON a.device_id = f.device_id
+               WHERE a.identifier = :ident""",
+            {"ident": identifier},
+        )
+        if not rows:
+            return
+        tokens = [r["fcm_token"] for r in rows if r.get("fcm_token")]
+        if not tokens:
+            return
+        message = fcm.MulticastMessage(
+            notification=fcm.Notification(title=title, body=body),
+            data={k: str(v) for k, v in (data or {}).items()},
+            tokens=tokens,
+        )
+        response = fcm.send_each(message)
+        logger.info("FCM push sent: %d success, %d failed out of %d",
+                     response.success_count, response.failure_count, len(tokens))
+    except Exception as e:
+        logger.debug("FCM push failed: %s", e)
+
+
+# ── Device tracking (async DB) ──────────────────────────────────
+
+_device_cache: Dict[str, Dict] = {}
+_device_cache_ts: Dict[str, float] = {}
+_DEVICE_CACHE_TTL = 5.0
+
+
+async def _cached_device(device_id: str, force: bool = False) -> Optional[Dict]:
+    now = time.time()
+    if not force:
+        cached = _device_cache.get(device_id)
+        ts = _device_cache_ts.get(device_id, 0)
+        if cached is not None and now - ts < _DEVICE_CACHE_TTL:
+            return cached
+    row = await db_mod.fetch_one(
+        "SELECT * FROM devices WHERE device_id = :did", {"did": device_id}
+    )
+    if row is None:
+        _device_cache[device_id] = None
+        _device_cache_ts[device_id] = now
+        return None
+    rows = await db_mod.fetch_all(
+        "SELECT * FROM accounts WHERE device_id = :did", {"did": device_id}
+    )
+    data = dict(row) | {"accounts": [dict(a) for a in rows]}
+    _device_cache[device_id] = data
+    _device_cache_ts[device_id] = now
+    return data
+
+
+async def ensure_device(device_id: str) -> Dict:
+    row = await db_mod.fetch_one(
+        "SELECT * FROM devices WHERE device_id = :did", {"did": device_id}
+    )
+    if row:
+        account_rows = await db_mod.fetch_all(
+            "SELECT * FROM accounts WHERE device_id = :did", {"did": device_id}
+        )
+        return dict(row) | {"accounts": [dict(a) for a in account_rows]}
+
+    now = datetime.utcnow().isoformat()
+    await db_mod.execute(
+        "INSERT INTO devices (device_id, first_seen) VALUES (:did, :fs)",
+        {"did": device_id, "fs": now},
+    )
+    return {"device_id": device_id, "first_seen": now, "accounts": []}
+
+
+async def get_device(device_id: str, force: bool = False) -> Optional[Dict]:
+    return await _cached_device(device_id, force=force)
+
+
+async def get_accounts(device_id: str) -> List[Dict]:
+    rows = await db_mod.fetch_all(
+        "SELECT * FROM accounts WHERE device_id = :did", {"did": device_id}
+    )
+    return [dict(r) for r in rows]
+
+
+async def add_account(device_id: str, api_key: str, identifier: str, password: str, demo: bool = True) -> bool:
+    _device_cache.pop(device_id, None)
+    await ensure_device(device_id)
+    await db_mod.execute(
+        """INSERT INTO accounts (device_id, api_key, identifier, password, demo)
+           VALUES (:did, :ak, :id, :pw, :dm)
+           ON CONFLICT (device_id, identifier)
+           DO UPDATE SET api_key = :ak2, password = :pw2, demo = :dm2""",
+        {"did": device_id, "ak": api_key, "id": identifier, "pw": password, "dm": int(demo),
+         "ak2": api_key, "pw2": password, "dm2": int(demo)},
+    )
+    return True
+
+
+async def remove_account(device_id: str, identifier: str) -> bool:
+    _device_cache.pop(device_id, None)
+    result = await db_mod.execute(
+        "DELETE FROM accounts WHERE device_id = :did AND identifier = :id",
+        {"did": device_id, "id": identifier},
+    )
+    # asyncpg returns status string "DELETE N", aiosqlite returns int or None
+    if isinstance(result, int):
+        return result > 0
+    # asyncpg: parse "DELETE N"
+    if isinstance(result, str) and result.startswith("DELETE"):
+        parts = result.split()
+        return len(parts) == 2 and parts[1].isdigit() and int(parts[1]) > 0
+    return bool(result)
+
+
+async def set_account_active(identifier: str, active: bool):
+    await db_mod.execute(
+        "UPDATE accounts SET active = :act WHERE identifier = :id",
+        {"act": int(active), "id": identifier},
+    )
+
+
+async def get_account_by_identifier(identifier: str) -> Optional[Dict]:
+    row = await db_mod.fetch_one(
+        "SELECT api_key, identifier, password, demo, active FROM accounts WHERE identifier = :id LIMIT 1",
+        {"id": identifier},
+    )
+    return dict(row) if row else None
+
+
+async def get_active_accounts() -> List[Dict]:
+    rows = await db_mod.fetch_all(
+        """SELECT DISTINCT identifier, api_key, password, demo
+           FROM accounts WHERE active = 1"""
+    )
+    return [dict(r) for r in rows]
+
+
+async def restore_device_by_capital_id(identifier: str, new_device_id: str) -> Optional[Dict]:
+    _device_cache.pop(new_device_id, None)
+    old_device = await db_mod.fetch_one(
+        """SELECT DISTINCT a.device_id FROM accounts a
+           WHERE a.identifier = :id AND a.device_id != :ndid""",
+        {"id": identifier, "ndid": new_device_id},
+    )
+    if old_device is None:
+        return None
+
+    old_did = old_device["device_id"]
+    _device_cache.pop(old_did, None)
+
+    existing = await db_mod.fetch_one(
+        "SELECT 1 FROM devices WHERE device_id = :did", {"did": new_device_id}
+    )
+
+    if existing is None:
+        now = datetime.utcnow().isoformat()
+        await db_mod.execute(
+            "UPDATE devices SET device_id = :ndid, restored_from = :old WHERE device_id = :odid",
+            {"ndid": new_device_id, "old": old_did, "odid": old_did},
+        )
+        await db_mod.execute(
+            "UPDATE accounts SET device_id = :ndid WHERE device_id = :odid",
+            {"ndid": new_device_id, "odid": old_did},
+        )
+    else:
+        await db_mod.execute(
+            """INSERT INTO accounts (device_id, api_key, identifier, password, demo, active)
+               SELECT :ndid, api_key, identifier, password, demo, active FROM accounts
+               WHERE device_id = :odid AND identifier NOT IN (
+                   SELECT identifier FROM accounts WHERE device_id = :ndid2
+               )""",
+            {"ndid": new_device_id, "odid": old_did, "ndid2": new_device_id},
+        )
+        await db_mod.execute("DELETE FROM devices WHERE device_id = :odid", {"odid": old_did})
+        await db_mod.execute("DELETE FROM accounts WHERE device_id = :odid", {"odid": old_did})
+
+    return await get_device(new_device_id)
+
+
+# ── Subscription / Trial / 30-Day Profit Tracking ─────────────────
+
+PERIOD_DAYS = 30
+
+
+async def _get_sub_record(identifier: str) -> Optional[Dict]:
+    row = await db_mod.fetch_one(
+        "SELECT * FROM subscriptions WHERE identifier = :id", {"id": identifier}
+    )
+    if row is None:
+        return None
+    record = dict(row)
+    period_rows = await db_mod.fetch_all(
+        "SELECT * FROM monthly_periods WHERE identifier = :id ORDER BY period_start",
+        {"id": identifier},
+    )
+    record["monthly_periods"] = [dict(p) for p in period_rows]
+    return record
+
+
+async def _save_sub_record(record: Dict):
+    ident = record["identifier"]
+    await db_mod.execute(
+        """INSERT INTO subscriptions (identifier, first_connected_at, trial_end, subscribed, subscription_end, paid_amount)
+           VALUES (:id, :fca, :te, :sub, :se, :pa)
+           ON CONFLICT (identifier)
+           DO UPDATE SET first_connected_at = :fca2, trial_end = :te2, subscribed = :sub2,
+                         subscription_end = :se2, paid_amount = :pa2""",
+        {"id": ident, "fca": record.get("first_connected_at"), "te": record.get("trial_end"),
+         "sub": int(record.get("subscribed", False)), "se": record.get("subscription_end"),
+         "pa": record.get("paid_amount", 0.0),
+         "fca2": record.get("first_connected_at"), "te2": record.get("trial_end"),
+         "sub2": int(record.get("subscribed", False)), "se2": record.get("subscription_end"),
+         "pa2": record.get("paid_amount", 0.0)},
+    )
+
+    for p in record.get("monthly_periods", []):
+        await db_mod.execute(
+            """INSERT INTO monthly_periods (identifier, period_start, period_end, starting_balance,
+               ending_balance, cumulative_profit, fee_15pct, fee_paid, paid_at)
+               VALUES (:id, :ps, :pe, :sb, :eb, :cp, :fp, :fpd, :pa)
+               ON CONFLICT (identifier, period_start)
+               DO UPDATE SET period_end = :pe2, ending_balance = :eb2, cumulative_profit = :cp2,
+                             fee_15pct = :fp2, fee_paid = :fpd2, paid_at = :pa2""",
+            {"id": ident, "ps": p["period_start"], "pe": p.get("period_end"),
+             "sb": p.get("starting_balance"), "eb": p.get("ending_balance"),
+             "cp": p.get("cumulative_profit", 0.0), "fp": p.get("fee_15pct", 0.0),
+             "fpd": int(p.get("fee_paid", False)), "pa": p.get("paid_at"),
+             "pe2": p.get("period_end"), "eb2": p.get("ending_balance"),
+             "cp2": p.get("cumulative_profit", 0.0), "fp2": p.get("fee_15pct", 0.0),
+             "fpd2": int(p.get("fee_paid", False)), "pa2": p.get("paid_at")},
+        )
+
+
+def _ensure_current_period(record: Dict, current_balance: float):
+    now = datetime.utcnow()
+    periods = record.setdefault("monthly_periods", [])
+
+    if not periods:
+        fc = record.get("first_connected_at")
+        period_start = datetime.fromisoformat(fc) if fc else now
+        periods.append({
+            "period_start": period_start.isoformat(),
+            "period_end": None,
+            "starting_balance": current_balance,
+            "ending_balance": None,
+            "cumulative_profit": 0.0,
+            "fee_15pct": 0.0,
+            "fee_paid": False,
+            "paid_at": None,
+        })
+        return
+
+    current = periods[-1]
+    period_start = datetime.fromisoformat(current["period_start"])
+
+    if now >= period_start + timedelta(days=PERIOD_DAYS):
+        current["period_end"] = (period_start + timedelta(days=PERIOD_DAYS)).isoformat()
+        current["ending_balance"] = current_balance
+        profit = current_balance - current["starting_balance"]
+        current["cumulative_profit"] = round(profit, 2)
+        current["fee_15pct"] = round(profit * 0.15, 2) if profit > 0 else 0.0
+
+        periods.append({
+            "period_start": current["period_end"],
+            "period_end": None,
+            "starting_balance": current_balance,
+            "ending_balance": None,
+            "cumulative_profit": 0.0,
+            "fee_15pct": 0.0,
+            "fee_paid": False,
+            "paid_at": None,
+        })
+    else:
+        profit = current_balance - current["starting_balance"]
+        current["cumulative_profit"] = round(profit, 2)
+        current["fee_15pct"] = round(profit * 0.15, 2) if profit > 0 else 0.0
+
+
+async def start_trial(identifier: str, balance: float) -> bool:
+    """Create the 30-day trial record if none exists. Returns True when a new
+    trial was actually created (callers decide whether to send the welcome
+    email — the trial only begins when the user explicitly starts the bot)."""
+    existing = await _get_sub_record(identifier)
+    if existing:
+        return False
+    now = datetime.utcnow()
+    record = {
+        "identifier": identifier,
+        "first_connected_at": now.isoformat(),
+        "trial_end": (now + timedelta(days=30)).isoformat(),
+        "subscribed": False,
+        "subscription_end": None,
+        "paid_amount": 0.0,
+        "monthly_periods": [
+            {
+                "period_start": now.isoformat(),
+                "period_end": None,
+                "starting_balance": balance,
+                "ending_balance": None,
+                "cumulative_profit": 0.0,
+                "fee_15pct": 0.0,
+                "fee_paid": False,
+                "paid_at": None,
+            }
+        ],
+    }
+    await _save_sub_record(record)
+    return True
+
+
+
 ACCOUNT_ID_PREFIX = "QFX"
 ACCOUNT_ID_DIGITS = 11
 
