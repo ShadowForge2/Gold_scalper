@@ -708,17 +708,17 @@ class CapitalClient:
             pass
         return []
 
-    def get_net_deposits(self, from_dt: datetime, to_dt: datetime) -> float:
+    def get_net_deposits(self, from_dt: datetime, to_dt: datetime) -> Optional[float]:
         """Net cash moved in/out of the trading account (deposits - withdrawals)
         over [from_dt, to_dt], read from Capital.com's transaction history.
 
         Used to strip funding events out of balance-difference P/L so a deposit
-        never looks like profit (and never gets charged the 15% fee). Fails
-        safe: any error/unknown response returns 0.0, which preserves the old
-        behaviour rather than corrupting the number.
+        never looks like profit (and never gets charged the 15% fee).  Returns
+        ``None`` when the history could not be read, so billing can fall back to
+        a stored value instead of silently treating a deposit as profit.
         """
         if not self._ensure_session():
-            return 0.0
+            return None
         try:
             r = self._request(
                 "GET",
@@ -730,7 +730,7 @@ class CapitalClient:
                 headers=self._auth_headers(),
             )
             if not r.ok:
-                return 0.0
+                return None
             txns = r.json().get("transactions", []) or []
             net = 0.0
             for t in txns:
@@ -758,7 +758,7 @@ class CapitalClient:
                     net += amt
             return round(net, 2)
         except Exception:
-            return 0.0
+            return None
 
     def get_filling_type(self, symbol: str) -> int:
         return 0

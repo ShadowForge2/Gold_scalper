@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import json
@@ -13,6 +14,7 @@ import httpx
 
 from app import database as db_mod
 from app import email_service
+from app import funding
 from app import identity
 
 logger = logging.getLogger("GoldScalper")
@@ -334,24 +336,49 @@ async def _save_sub_record(record: Dict):
     for p in record.get("monthly_periods", []):
         await db_mod.execute(
             """INSERT INTO monthly_periods (identifier, period_start, period_end, starting_balance,
-               ending_balance, cumulative_profit, fee_15pct, fee_paid, paid_at)
-               VALUES (:id, :ps, :pe, :sb, :eb, :cp, :fp, :fpd, :pa)
+               ending_balance, net_deposits, cumulative_profit, fee_15pct, fee_paid, paid_at)
+               VALUES (:id, :ps, :pe, :sb, :eb, :nd, :cp, :fp, :fpd, :pa)
                ON CONFLICT (identifier, period_start)
-               DO UPDATE SET period_end = :pe2, ending_balance = :eb2, cumulative_profit = :cp2,
-                             fee_15pct = :fp2, fee_paid = :fpd2, paid_at = :pa2""",
+               DO UPDATE SET period_end = :pe2, ending_balance = :eb2, net_deposits = :nd2,
+                             cumulative_profit = :cp2, fee_15pct = :fp2, fee_paid = :fpd2,
+                             paid_at = :pa2""",
             {"id": ident, "ps": p["period_start"], "pe": p.get("period_end"),
              "sb": p.get("starting_balance"), "eb": p.get("ending_balance"),
+             "nd": p.get("net_deposits", 0.0),
              "cp": p.get("cumulative_profit", 0.0), "fp": p.get("fee_15pct", 0.0),
              "fpd": int(p.get("fee_paid", False)), "pa": p.get("paid_at"),
              "pe2": p.get("period_end"), "eb2": p.get("ending_balance"),
+             "nd2": p.get("net_deposits", 0.0),
              "cp2": p.get("cumulative_profit", 0.0), "fp2": p.get("fee_15pct", 0.0),
              "fpd2": int(p.get("fee_paid", False)), "pa2": p.get("paid_at")},
         )
 
 
-def _ensure_current_period(record: Dict, current_balance: float):
-    now = datetime.utcnow()
+async def _ensure_current_period(
+    record: Dict,
+    current_balance: float,
+    deposit_fetcher=None,
+    now: Optional[datetime] = None,
+):
+    """Maintain the rolling 30-day billing periods.
+
+    Profit is measured as ``balance change minus net external funding`` so a
+    deposit/withdrawal never inflates or deflates the 15% fee.  When a period
+    boundary is reached the old period is finalised using funding since its own
+    start, and the new period restarts from the balance observed *now* — the
+    detection moment — so no window is counted twice.
+    """
+    now = now or datetime.utcnow()
     periods = record.setdefault("monthly_periods", [])
+
+    async def _dep(start: datetime, end: datetime, fallback: float) -> float:
+        if deposit_fetcher is None:
+            return fallback
+        try:
+            value = await deposit_fetcher(start, end)
+            return float(value) if value is not None else fallback
+        except Exception:
+            return fallback
 
     if not periods:
         fc = record.get("first_connected_at")
@@ -361,6 +388,7 @@ def _ensure_current_period(record: Dict, current_balance: float):
             "period_end": None,
             "starting_balance": current_balance,
             "ending_balance": None,
+            "net_deposits": 0.0,
             "cumulative_profit": 0.0,
             "fee_15pct": 0.0,
             "fee_paid": False,
@@ -370,26 +398,43 @@ def _ensure_current_period(record: Dict, current_balance: float):
 
     current = periods[-1]
     period_start = datetime.fromisoformat(current["period_start"])
+    prev_dep = float(current.get("net_deposits") or 0.0)
+
+    # A record created without a real starting balance (e.g. restored at startup
+    # with balance 0) would make the whole existing equity look like profit.
+    # Anchor the baseline to the first balance we actually observe; funding
+    # before that moment is capital, never trading profit.
+    if not current.get("starting_balance") or float(current.get("starting_balance") or 0) <= 0:
+        current["starting_balance"] = current_balance
+        current["net_deposits"] = 0.0
+        current["cumulative_profit"] = 0.0
+        current["fee_15pct"] = 0.0
+        return
 
     if now >= period_start + timedelta(days=PERIOD_DAYS):
-        current["period_end"] = (period_start + timedelta(days=PERIOD_DAYS)).isoformat()
+        dep = await _dep(period_start, now, prev_dep)
+        current["period_end"] = now.isoformat()
         current["ending_balance"] = current_balance
-        profit = current_balance - current["starting_balance"]
+        current["net_deposits"] = round(dep, 2)
+        profit = (current_balance - current["starting_balance"]) - dep
         current["cumulative_profit"] = round(profit, 2)
         current["fee_15pct"] = round(profit * 0.15, 2) if profit > 0 else 0.0
 
         periods.append({
-            "period_start": current["period_end"],
+            "period_start": now.isoformat(),
             "period_end": None,
             "starting_balance": current_balance,
             "ending_balance": None,
+            "net_deposits": 0.0,
             "cumulative_profit": 0.0,
             "fee_15pct": 0.0,
             "fee_paid": False,
             "paid_at": None,
         })
     else:
-        profit = current_balance - current["starting_balance"]
+        dep = await _dep(period_start, now, prev_dep)
+        current["net_deposits"] = round(dep, 2)
+        profit = (current_balance - current["starting_balance"]) - dep
         current["cumulative_profit"] = round(profit, 2)
         current["fee_15pct"] = round(profit * 0.15, 2) if profit > 0 else 0.0
 
@@ -416,6 +461,7 @@ async def start_trial(identifier: str, balance: float) -> bool:
                 "period_end": None,
                 "starting_balance": balance,
                 "ending_balance": None,
+                "net_deposits": 0.0,
                 "cumulative_profit": 0.0,
                 "fee_15pct": 0.0,
                 "fee_paid": False,
@@ -452,7 +498,10 @@ async def get_subscription(identifier: str, current_balance: float = 0.0) -> Dic
         return empty
 
     if current_balance > 0:
-        _ensure_current_period(record, current_balance)
+        async def _deposit_fetcher(start: datetime, end: datetime):
+            return await funding.net_deposits(identifier, start, end)
+
+        await _ensure_current_period(record, current_balance, _deposit_fetcher)
         await _save_sub_record(record)
 
     periods = record.get("monthly_periods", [])

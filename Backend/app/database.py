@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS monthly_periods (
     period_end TEXT,
     starting_balance REAL,
     ending_balance REAL,
+    net_deposits REAL DEFAULT 0.0,
     cumulative_profit REAL DEFAULT 0.0,
     fee_15pct REAL DEFAULT 0.0,
     fee_paid INTEGER DEFAULT 0,
@@ -235,6 +236,7 @@ async def init_db():
                 for col_sql in (
                     "ALTER TABLE accounts ADD COLUMN account_id TEXT",
                     "ALTER TABLE accounts ADD COLUMN client_id TEXT",
+                    "ALTER TABLE monthly_periods ADD COLUMN net_deposits REAL DEFAULT 0.0",
                 ):
                     try:
                         await db.execute(col_sql)
@@ -290,5 +292,9 @@ async def init_db():
         pass
     try:
         await database.execute("CREATE INDEX IF NOT EXISTS idx_accounts_client_id ON accounts(client_id)")
+    except Exception:
+        pass
+    try:
+        await database.execute("ALTER TABLE monthly_periods ADD COLUMN net_deposits REAL DEFAULT 0.0")
     except Exception:
         pass

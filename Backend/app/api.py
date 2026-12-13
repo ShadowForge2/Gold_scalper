@@ -30,6 +30,7 @@ from app.subscription import (
 )
 from app.capital_client import CapitalClient
 from app import email_service
+from app import funding
 from app import identity
 import config as cfg
 
@@ -979,9 +980,6 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         return result
 
     # ── Deposit / withdrawal separation ─────────────────────────
-    _DEPOSIT_CACHE: Dict[str, tuple] = {}
-    _DEPOSIT_TTL = 300.0
-
     def _parse_dt(s) -> Optional[datetime]:
         if not s:
             return None
@@ -991,41 +989,17 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return None
 
     async def _net_deposits_for(ident: str, from_dt: datetime, to_dt: datetime) -> float:
-        """Net deposits/withdrawals over [from_dt, to_dt], cached briefly.
+        """Funding total over [from_dt, to_dt] via the shared funding cache.
 
-        Reads Capital.com's transaction history via a short-lived client so a
-        funding event is never mistaken for trading profit. Fails safe to 0.0.
+        Returns 0.0 when unknown so display never breaks; billing uses the
+        stricter ``funding.net_deposits`` directly and falls back to its stored
+        value instead of treating an unknown as zero.
         """
-        now_ts = time.time()
-        cached = _DEPOSIT_CACHE.get(ident)
-        if cached and now_ts - cached[0] < _DEPOSIT_TTL:
-            return cached[1]
-        acct = await get_account_by_identifier(ident)
-        if not acct:
-            return 0.0
-
-        def _fetch():
-            c = CapitalClient()
-            c._timeout = 10
-            try:
-                if c.initialize(
-                    api_key=acct["api_key"], identifier=acct["identifier"],
-                    password=acct["password"], demo=bool(acct.get("demo", True)),
-                ):
-                    return c.get_net_deposits(from_dt, to_dt)
-                return 0.0
-            finally:
-                try:
-                    c.shutdown()
-                except Exception:
-                    pass
-
         try:
-            val = await asyncio.to_thread(_fetch)
+            value = await funding.net_deposits(ident, from_dt, to_dt)
+            return float(value) if value is not None else 0.0
         except Exception:
-            val = 0.0
-        _DEPOSIT_CACHE[ident] = (now_ts, val)
-        return val
+            return 0.0
 
     # ── Device Bot Performance ──────────────────────────────────
     @app.get("/api/device/bot/performance")

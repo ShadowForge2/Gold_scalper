@@ -135,9 +135,11 @@ async def migrate_key(old: str, new: str) -> None:
         await db_mod.execute(
             """INSERT INTO monthly_periods
                    (identifier, period_start, period_end, starting_balance,
-                    ending_balance, cumulative_profit, fee_15pct, fee_paid, paid_at)
+                    ending_balance, net_deposits, cumulative_profit, fee_15pct,
+                    fee_paid, paid_at)
                SELECT :new, period_start, period_end, starting_balance,
-                      ending_balance, cumulative_profit, fee_15pct, fee_paid, paid_at
+                      ending_balance, net_deposits, cumulative_profit, fee_15pct,
+                      fee_paid, paid_at
                FROM monthly_periods WHERE identifier = :old
                ON CONFLICT (identifier, period_start) DO NOTHING""",
             {"old": old, "new": new},
