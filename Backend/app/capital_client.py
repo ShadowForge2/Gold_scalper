@@ -63,6 +63,11 @@ class CapitalClient:
         self.base_url = None
         self.cst = None
         self.security_token = None
+        # Canonical customer identity returned by POST /api/v1/session.
+        # clientId is customer-level (shared by that customer's demo/live/
+        # multiple sub-accounts); currentAccountId identifies the active one.
+        self.client_id: Optional[str] = None
+        self.current_account_id: Optional[str] = None
         self._session = requests.Session()
         self._last_activity = 0.0
         self._symbol_info_cache: Dict[str, Dict] = {}
@@ -114,6 +119,9 @@ class CapitalClient:
                     self.connected = True
                     self._last_activity = time.time()
                     data = r.json()
+                    # Canonical identity for billing/trial + account merging.
+                    self.client_id = str(data.get("clientId") or "").strip() or None
+                    self.current_account_id = str(data.get("currentAccountId") or "").strip() or None
                     self._prev_balance = data.get("accountInfo", {}).get("balance", 0)
                     self._last_order_error = ""
                     self._last_error_code = ""
@@ -381,6 +389,8 @@ class CapitalClient:
                         raw_profit = float(bal.get("profitLoss", 0))
                         return {
                             "account_number": acct.get("accountId", ""),
+                            "client_id": self.client_id,
+                            "current_account_id": self.current_account_id,
                             "balance": raw_balance,
                             "equity": raw_balance + raw_profit,
                             "margin": 0,
@@ -697,6 +707,58 @@ class CapitalClient:
         except Exception:
             pass
         return []
+
+    def get_net_deposits(self, from_dt: datetime, to_dt: datetime) -> float:
+        """Net cash moved in/out of the trading account (deposits - withdrawals)
+        over [from_dt, to_dt], read from Capital.com's transaction history.
+
+        Used to strip funding events out of balance-difference P/L so a deposit
+        never looks like profit (and never gets charged the 15% fee). Fails
+        safe: any error/unknown response returns 0.0, which preserves the old
+        behaviour rather than corrupting the number.
+        """
+        if not self._ensure_session():
+            return 0.0
+        try:
+            r = self._request(
+                "GET",
+                f"{self.base_url}/api/v1/history/transactions",
+                params={
+                    "from": from_dt.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "to": to_dt.strftime("%Y-%m-%dT%H:%M:%S"),
+                },
+                headers=self._auth_headers(),
+            )
+            if not r.ok:
+                return 0.0
+            txns = r.json().get("transactions", []) or []
+            net = 0.0
+            for t in txns:
+                ttype = str(
+                    t.get("transactionType")
+                    or t.get("type")
+                    or t.get("status")
+                    or ""
+                ).upper()
+                if "DEPOSIT" not in ttype and "WITHDRAW" not in ttype:
+                    continue
+                try:
+                    amt = float(
+                        t.get("amount")
+                        or t.get("size")
+                        or t.get("value")
+                        or 0
+                    )
+                except (TypeError, ValueError):
+                    amt = 0.0
+                amt = abs(amt)
+                if "WITHDRAW" in ttype:
+                    net -= amt
+                else:
+                    net += amt
+            return round(net, 2)
+        except Exception:
+            return 0.0
 
     def get_filling_type(self, symbol: str) -> int:
         return 0

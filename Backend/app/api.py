@@ -30,6 +30,7 @@ from app.subscription import (
 )
 from app.capital_client import CapitalClient
 from app import email_service
+from app import identity
 import config as cfg
 
 
@@ -480,10 +481,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             hint = c.last_error_hint()
             last_err = c.last_error()
             err_msg = str(last_err[1]) if last_err and len(last_err) > 1 else str(last_err or "")
+            cid = getattr(c, "client_id", None)
             c.shutdown()
-            return ok, hint, err_msg
+            return ok, hint, err_msg, cid
 
-        ok, hint, err_msg = await asyncio.to_thread(_validate_creds)
+        ok, hint, err_msg, customer_id = await asyncio.to_thread(_validate_creds)
         if not ok:
             logger.warning("Capital.com auth failed for %s with demo=%s: %s", ident, data.demo, err_msg)
 
@@ -499,9 +501,9 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return JSONResponse(status_code=401, content=content)
 
         await _auth_clear(key)
-        await restore_device_by_capital_id(ident, did)
+        await restore_device_by_capital_id(ident, did, client_id=customer_id)
         await ensure_device(did)
-        await add_account(did, data.api_key, ident, data.password, data.demo)
+        await add_account(did, data.api_key, ident, data.password, data.demo, client_id=customer_id)
         if bot_pool and existing:
             prev_type = "demo" if existing.get("demo", True) else "live"
             new_type = "demo" if data.demo else "live"
@@ -540,11 +542,102 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not _db_ok():
             return _no_db()
         did = device_id or "unknown"
+        if bot_pool:
+            try:
+                if await asyncio.to_thread(bot_pool.is_running, identifier):
+                    await asyncio.to_thread(bot_pool.stop, identifier, True)
+                    bot_pool.add_log(identifier, "Account disconnected — bot stopped.", "WARNING")
+            except Exception as e:
+                logger.warning("Failed to stop bot while disconnecting %s: %s", identifier, e)
         ok = await remove_account(did, identifier)
         if not ok:
             return JSONResponse(status_code=404, content={"error": "Account not found"})
+        identity.invalidate(identifier)
         dev = await get_device(did)
         return {"success": True, "accounts": [sanitize_account(a) for a in (dev.get("accounts") or [])]}
+
+    # ── Device Notifications ────────────────────────────────────
+    async def _device_ident(did: str) -> Optional[str]:
+        dev = await get_device(did)
+        if not dev or not dev.get("accounts"):
+            return None
+        return dev["accounts"][0]["identifier"]
+
+    @app.get("/api/device/notifications")
+    async def device_list_notifications(device_id: str = Header(None, alias="X-Device-Id")):
+        if not _db_ok():
+            return _no_db()
+        ident = await _device_ident(device_id or "unknown")
+        if not ident:
+            return {"notifications": [], "unread_count": 0}
+        notes = await get_notifications(ident)
+        unread = await get_unread_notification_count(ident)
+        return {"notifications": notes, "unread_count": unread}
+
+    @app.post("/api/device/notifications/mark-read")
+    async def device_mark_notifications_read(request: Request, device_id: str = Header(None, alias="X-Device-Id")):
+        if not _db_ok():
+            return _no_db()
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        payload = payload or {}
+        nid = payload.get("id")
+        if nid:
+            await mark_notification_read(str(nid))
+            return {"success": True}
+        ident = await _device_ident(device_id or "unknown")
+        if ident:
+            await mark_all_notifications_read(ident)
+        return {"success": True}
+
+    # ── Device Email Preferences ────────────────────────────────
+    @app.get("/api/device/email/status")
+    async def device_email_status(device_id: str = Header(None, alias="X-Device-Id")):
+        if not _db_ok():
+            return _no_db()
+        ident = await _device_ident(device_id or "unknown")
+        if not ident:
+            return {
+                "configured": email_service.email_configured(),
+                "email": None, "allow_email": False,
+                "allow_push": True, "allow_marketing": False, "is_new": True,
+            }
+        prefs = await email_service.get_email_prefs(ident)
+        return {
+            "configured": email_service.email_configured(),
+            "email": await identity.resolve_email(ident),
+            "allow_email": prefs["allow_email"],
+            "allow_push": prefs["allow_push"],
+            "allow_marketing": prefs["allow_marketing"],
+            "is_new": prefs.get("updated_at") is None,
+        }
+
+    @app.post("/api/device/email/prefs")
+    async def device_email_prefs(request: Request, device_id: str = Header(None, alias="X-Device-Id")):
+        if not _db_ok():
+            return _no_db()
+        ident = await _device_ident(device_id or "unknown")
+        if not ident:
+            return JSONResponse(status_code=400, content={"error": "No accounts saved"})
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        payload = payload or {}
+        allow_email = bool(payload.get("allow_email"))
+        allow_push = bool(payload.get("allow_push", True))
+        allow_marketing = bool(payload.get("allow_marketing"))
+        send_welcome = bool(payload.get("send_welcome"))
+        await email_service.set_email_prefs(ident, allow_email, allow_push, allow_marketing)
+        if send_welcome and allow_email:
+            try:
+                sub = await get_subscription(ident)
+                await email_service.email_billing_welcome(ident, sub.get("trial_end") or "")
+            except Exception as e:
+                logger.debug("Welcome email failed: %s", e)
+        return {"success": True, "email": await identity.resolve_email(ident)}
 
     # ── Device Bot Control (keyed by Capital.com identifier) ────
     @app.post("/api/device/bot/start")
@@ -885,6 +978,55 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             result.append({"date": dk, "trades": v["total"], "pnl": round(v["pnl"], 2), "wr": wr})
         return result
 
+    # ── Deposit / withdrawal separation ─────────────────────────
+    _DEPOSIT_CACHE: Dict[str, tuple] = {}
+    _DEPOSIT_TTL = 300.0
+
+    def _parse_dt(s) -> Optional[datetime]:
+        if not s:
+            return None
+        try:
+            return datetime.fromisoformat(str(s).replace("Z", "+00:00")).replace(tzinfo=None)
+        except Exception:
+            return None
+
+    async def _net_deposits_for(ident: str, from_dt: datetime, to_dt: datetime) -> float:
+        """Net deposits/withdrawals over [from_dt, to_dt], cached briefly.
+
+        Reads Capital.com's transaction history via a short-lived client so a
+        funding event is never mistaken for trading profit. Fails safe to 0.0.
+        """
+        now_ts = time.time()
+        cached = _DEPOSIT_CACHE.get(ident)
+        if cached and now_ts - cached[0] < _DEPOSIT_TTL:
+            return cached[1]
+        acct = await get_account_by_identifier(ident)
+        if not acct:
+            return 0.0
+
+        def _fetch():
+            c = CapitalClient()
+            c._timeout = 10
+            try:
+                if c.initialize(
+                    api_key=acct["api_key"], identifier=acct["identifier"],
+                    password=acct["password"], demo=bool(acct.get("demo", True)),
+                ):
+                    return c.get_net_deposits(from_dt, to_dt)
+                return 0.0
+            finally:
+                try:
+                    c.shutdown()
+                except Exception:
+                    pass
+
+        try:
+            val = await asyncio.to_thread(_fetch)
+        except Exception:
+            val = 0.0
+        _DEPOSIT_CACHE[ident] = (now_ts, val)
+        return val
+
     # ── Device Bot Performance ──────────────────────────────────
     @app.get("/api/device/bot/performance")
     async def device_bot_performance(request: Request, device_id: str = Header(None, alias="X-Device-Id")):
@@ -951,6 +1093,21 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             "monthly": _monthly_breakdown(sorted_closed, starting),
             "daily": _daily_breakdown(sorted_closed),
         }
+        # Strip funding events out of the balance difference so a deposit does
+        # not read as profit (and is never charged the performance fee).
+        dep_from = datetime.utcnow() - timedelta(days=30)
+        if sorted_closed:
+            fd = _parse_dt(sorted_closed[0].get("closed_at", ""))
+            if fd:
+                dep_from = fd
+        try:
+            net_dep = await _net_deposits_for(ident, dep_from, datetime.utcnow())
+        except Exception:
+            net_dep = 0.0
+        result["net_deposits"] = round(net_dep, 2)
+        result["deposits"] = round(net_dep, 2) if net_dep > 0 else 0.0
+        result["withdrawals"] = round(-net_dep, 2) if net_dep < 0 else 0.0
+        result["trading_pnl"] = round((balance - starting) - net_dep, 2)
         _poll_store(_poll_rate_key(request, device_id), result)
         return result
 
@@ -983,6 +1140,17 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         account = state.get("account") or {}
         balance = account.get("balance", 0) or 0
 
+        dep_from_eq = datetime.utcnow() - timedelta(days=30)
+        if sorted_closed:
+            fd = _parse_dt(sorted_closed[0].get("closed_at", ""))
+            if fd:
+                dep_from_eq = fd
+        try:
+            eq_deposits = await _net_deposits_for(ident, dep_from_eq, datetime.utcnow())
+        except Exception:
+            eq_deposits = 0.0
+        live_equity = balance - eq_deposits
+
         if not closed or starting <= 0:
             if balance > 0:
                 return {"points": [{"time": now.isoformat(), "balance": round(balance, 2)}]}
@@ -1014,10 +1182,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 dt = datetime.fromisoformat(m + "-01")
                 if dt >= year_start:
                     points.append({"time": dt.isoformat(), "balance": monthly[m]})
-            account = state.get("account") or {}
-            balance = account.get("balance", 0) or 0
-            if balance > 0:
-                points.append({"time": now.isoformat(), "balance": round(balance, 2)})
+            if live_equity > 0:
+                points.append({"time": now.isoformat(), "balance": round(live_equity, 2)})
 
         elif period == "monthly":
             month_start = datetime(now.year, now.month, 1)
@@ -1047,10 +1213,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     points.append({"time": month_start.isoformat(), "balance": round(balance_at_start, 2)})
             for d in sorted(daily.keys()):
                 points.append({"time": d + "T00:00:00", "balance": daily[d]})
-            account = state.get("account") or {}
-            balance = account.get("balance", 0) or 0
-            if balance > 0:
-                points.append({"time": now.isoformat(), "balance": round(balance, 2)})
+            if live_equity > 0:
+                points.append({"time": now.isoformat(), "balance": round(live_equity, 2)})
 
         else:
             points.append({"time": sorted_closed[0].get("closed_at", ""), "balance": round(starting, 2)})
@@ -1060,10 +1224,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     "time": t.get("closed_at", ""),
                     "balance": round(running, 2),
                 })
-            account = state.get("account") or {}
-            balance = account.get("balance", 0) or 0
-            if balance > 0:
-                points.append({"time": now.isoformat(), "balance": round(balance, 2)})
+            if live_equity > 0:
+                points.append({"time": now.isoformat(), "balance": round(live_equity, 2)})
 
         result = {"points": points}
         _poll_store(_poll_rate_key(request, device_id), result)

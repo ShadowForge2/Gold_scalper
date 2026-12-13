@@ -303,6 +303,28 @@ class BotPool:
             if symbol_info:
                 account["bid"] = symbol_info.get("bid", 0)
                 account["ask"] = symbol_info.get("ask", 0)
+            # Per-pair live quotes for the dashboard (armed strategy symbols).
+            if bot.client:
+                try:
+                    engines = getattr(bot, "_symbol_pull_engine", {}) or {}
+                    active = [s for s, e in engines.items() if e is not None]
+                    if not active:
+                        active = list(getattr(bot, "symbols", None) or [bot.symbol])
+                    quotes = []
+                    for sym in active:
+                        qi = bot.client.get_symbol_info(sym)
+                        if not qi:
+                            continue
+                        quotes.append({
+                            "symbol": sym,
+                            "bid": qi.get("bid", 0),
+                            "ask": qi.get("ask", 0),
+                            "digits": qi.get("digits", 2),
+                            "spread": qi.get("spread", 0),
+                        })
+                    account["quotes"] = quotes
+                except Exception:
+                    account["quotes"] = []
             state = bot.get_state_summary() if hasattr(bot, 'get_state_summary') else {}
             logs = bot.logger.logs[-50:]
         payload = {

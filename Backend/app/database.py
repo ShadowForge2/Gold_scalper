@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     demo INTEGER NOT NULL DEFAULT 1,
     active INTEGER NOT NULL DEFAULT 0,
     account_id TEXT,
+    client_id TEXT,
     PRIMARY KEY (device_id, identifier)
 )
 """
@@ -231,6 +232,18 @@ async def init_db():
                         await db.execute(f"ALTER TABLE accounts ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
                     except Exception:
                         pass
+                for col_sql in (
+                    "ALTER TABLE accounts ADD COLUMN account_id TEXT",
+                    "ALTER TABLE accounts ADD COLUMN client_id TEXT",
+                ):
+                    try:
+                        await db.execute(col_sql)
+                    except Exception:
+                        pass
+                try:
+                    await db.execute("CREATE INDEX IF NOT EXISTS idx_accounts_client_id ON accounts(client_id)")
+                except Exception:
+                    pass
                 database = db
                 # Enable Supabase Realtime on notifications table
                 try:
@@ -272,14 +285,10 @@ async def init_db():
     except Exception:
         pass
     try:
-        await database.execute("ALTER TABLE accounts ADD COLUMN account_id TEXT")
+        await database.execute("ALTER TABLE accounts ADD COLUMN client_id TEXT")
     except Exception:
         pass
     try:
-        await database.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_account_id ON accounts(account_id)")
-    except Exception:
-        pass
-    try:
-        await database.execute("CREATE INDEX IF NOT EXISTS idx_accounts_identifier ON accounts(identifier)")
+        await database.execute("CREATE INDEX IF NOT EXISTS idx_accounts_client_id ON accounts(client_id)")
     except Exception:
         pass

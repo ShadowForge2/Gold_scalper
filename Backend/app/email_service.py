@@ -7,6 +7,7 @@ from typing import Dict, List, Optional
 import httpx
 
 from app import database as db_mod
+from app import identity
 
 logger = logging.getLogger("GoldScalper")
 
@@ -113,6 +114,7 @@ def email_configured() -> bool:
 # ── Email permission store ──────────────────────────────────────────
 
 async def get_email_prefs(identifier: str) -> Dict:
+    identifier = await identity.canonicalize(identifier)
     row = await db_mod.fetch_one(
         "SELECT allow_email, allow_push, allow_marketing, updated_at "
         "FROM email_prefs WHERE identifier = :id",
@@ -134,6 +136,7 @@ async def get_email_prefs(identifier: str) -> Dict:
 
 
 async def set_email_prefs(identifier: str, allow_email: bool, allow_push: bool, allow_marketing: bool):
+    identifier = await identity.canonicalize(identifier)
     await db_mod.execute(
         """INSERT INTO email_prefs (identifier, allow_email, allow_push, allow_marketing, updated_at)
            VALUES (:id, :ae, :ap, :am, :ua)
@@ -168,6 +171,7 @@ async def grant_first_connection_prefs(identifier: str, allow_email: bool, allow
 # ── Send throttle (email_log table) ─────────────────────────────────
 
 async def _last_sent(identifier: str, email_type: str) -> Optional[datetime]:
+    identifier = await identity.canonicalize(identifier)
     row = await db_mod.fetch_one(
         "SELECT sent_at FROM email_log WHERE identifier = :id AND email_type = :t ORDER BY sent_at DESC LIMIT 1",
         {"id": identifier, "t": email_type},
@@ -181,6 +185,7 @@ async def _last_sent(identifier: str, email_type: str) -> Optional[datetime]:
 
 
 async def _record_sent(identifier: str, email_type: str):
+    identifier = await identity.canonicalize(identifier)
     try:
         await db_mod.execute(
             "INSERT INTO email_log (identifier, email_type, sent_at) VALUES (:id, :t, :sa)",
@@ -210,6 +215,7 @@ async def send_email(identifier: str, email_type: str, subject: str, html: str, 
     """
     if not _enabled():
         return False
+    identifier = await identity.canonicalize(identifier)
     prefs = await get_email_prefs(identifier)
     if not prefs["allow_email"]:
         return False
@@ -218,7 +224,7 @@ async def send_email(identifier: str, email_type: str, subject: str, html: str, 
     if not await _can_send(identifier, email_type):
         return False
 
-    to_addr = identifier
+    to_addr = await identity.resolve_email(identifier)
     payload = {
         "from": RESEND_FROM_EMAIL,
         "to": [to_addr],

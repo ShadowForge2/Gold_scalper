@@ -39,12 +39,6 @@ Live fill handling (same convention as the wave/momentum engines):
   - Exits are emitted as pending actions; the bot closes at market and calls
     confirm_exit(). Until confirmed, the action is returned on every feed()
     so a failed close retries next tick.
-
-Daily guards (per symbol, "daily profit bot"):
-  - daily_target_r  > 0: stop NEW entries once the day's net R reaches it.
-  - daily_max_loss_r > 0: stop NEW entries once the day's net R hits -max.
-  The day rolls over at UTC midnight. An open position is never force-closed
-  by these guards (only new entries are blocked).
 """
 
 import os
@@ -67,8 +61,6 @@ class PullPrevH1Scalper:
         max_hold_bars: int = 0,  # 0 = no time kill, profit exits only
         round_trip_price: float = 0.0,
         min_h1_bars: int = 30,
-        daily_target_r: float = 0.0,
-        daily_max_loss_r: float = 0.0,
         pump_atr: float = 0.5,
         bigalign_enabled: bool = False,
         bigalign_mult: float = 1.0,
@@ -88,8 +80,6 @@ class PullPrevH1Scalper:
         self.max_hold_bars = int(max_hold_bars)
         self.round_trip_price = float(round_trip_price)
         self.min_h1_bars = int(min_h1_bars)
-        self.daily_target_r = float(daily_target_r)
-        self.daily_max_loss_r = float(daily_max_loss_r)
         # Pattern-recognition gate ("bigalign"): only take a pull entry when the
         # completed H1 candle body is large (>= bigalign_mult x H1-ATR) AND its
         # direction aligns with the entry. Filters out weak/chop H1 bodies that
@@ -470,9 +460,6 @@ class PullPrevH1Scalper:
         if self._liquidity_blocks(dirn):
             self._log(self._liquidity_skip_msg(dirn, reason))
             return
-        if not self.can_trade:
-            self._log(f"entry blocked by daily guard (daily_r={self._daily_r:+.3f})")
-            return
         self._pending = {
             "type": "enter",
             "direction": "BUY" if self._h1dir > 0 else "SELL",
@@ -688,12 +675,6 @@ class PullPrevH1Scalper:
 
     @property
     def can_trade(self) -> bool:
-        if self._daily_r == 0 and self._daily_day is None:
-            return True
-        if self.daily_target_r > 0 and self._daily_r >= self.daily_target_r:
-            return False
-        if self.daily_max_loss_r > 0 and self._daily_r <= -self.daily_max_loss_r:
-            return False
         return True
 
     @property

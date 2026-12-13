@@ -87,8 +87,6 @@ EVENT_LOSS_GROUP = {
 VOLATILITY_REGIME_ENABLED = _env_bool("VOLATILITY_REGIME_ENABLED", True)
 VOLATILITY_ATR_MULT = _env_float("VOLATILITY_ATR_MULT", 1.5)  # current ATR > 1.5x avg = high vol
 VOLATILITY_LOT_REDUCTION = _env_float("VOLATILITY_LOT_REDUCTION", 0.5)  # 50% lot during high vol
-CONSECUTIVE_LOSS_SKIP = _env_int("CONSECUTIVE_LOSS_SKIP", 5)  # skip regime after N consecutive losses
-CONSECUTIVE_LOSS_RESET_HOURS = _env_float("CONSECUTIVE_LOSS_RESET_HOURS", 4.0)  # reset counter after N hours
 
 # Hard safety cap on lot size regardless of API/equity scaling.
 MAX_LOT = _env_float("MAX_LOT", 9999.0)
@@ -401,30 +399,12 @@ PULL_BIG_ALIGN_MULT = {
     "US500": _env_float("PULL_BIG_ALIGN_US500_MULT", 1.0),
     "US30": _env_float("PULL_BIG_ALIGN_US30_MULT", 1.0),
 }
-PULL_DAILY_TARGET_R = {
-    "XAUUSD": _env_float("PULL_DAILY_TARGET_R_XAUUSD", 0.0),
-    "US100": _env_float("PULL_DAILY_TARGET_R_US100", 0.0),
-    "JP225": _env_float("PULL_DAILY_TARGET_R_JP225", 0.0),
-    "DE40": _env_float("PULL_DAILY_TARGET_R_DE40", 0.0),
-    "US500": _env_float("PULL_DAILY_TARGET_R_US500", 0.0),
-    "US30": _env_float("PULL_DAILY_TARGET_R_US30", 0.0),
-}
-PULL_DAILY_MAX_LOSS_R = {
-    "XAUUSD": _env_float("PULL_DAILY_MAX_LOSS_R_XAUUSD", 0.0),
-    "US100": _env_float("PULL_DAILY_MAX_LOSS_R_US100", 0.0),
-    "JP225": _env_float("PULL_DAILY_MAX_LOSS_R_JP225", 0.0),
-    "DE40": _env_float("PULL_DAILY_MAX_LOSS_R_DE40", 0.0),
-    "US500": _env_float("PULL_DAILY_MAX_LOSS_R_US500", 0.0),
-    "US30": _env_float("PULL_DAILY_MAX_LOSS_R_US30", 0.0),
-}
 SYMBOL_PULL_PARAMS = {
     sym: {
         "pull_r": _env_float(f"PULL_PULL_R_{sym}", PULL_SYMBOL_DEFAULTS.get(sym, {}).get("pull_r", 0.30)),
         "trail_r": _env_float(f"PULL_TRAIL_R_{sym}", PULL_SYMBOL_DEFAULTS.get(sym, {}).get("trail_r", 0.35)),
         "max_hold": _env_int(f"PULL_MAX_HOLD_{sym}", PULL_SYMBOL_DEFAULTS.get(sym, {}).get("max_hold", 0)),
         "round_trip": PULL_SYMBOL_ROUND_TRIP.get(sym, 0.0),
-        "daily_target_r": PULL_DAILY_TARGET_R.get(sym, 0.0),
-        "daily_max_loss_r": PULL_DAILY_MAX_LOSS_R.get(sym, 0.0),
         "bigalign_enabled": bool(PULL_BIG_ALIGN_ENABLED),
         "bigalign_mult": PULL_BIG_ALIGN_MULT.get(sym, 1.0),
     }

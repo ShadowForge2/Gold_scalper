@@ -13,6 +13,7 @@ import httpx
 
 from app import database as db_mod
 from app import email_service
+from app import identity
 
 logger = logging.getLogger("GoldScalper")
 
@@ -63,7 +64,7 @@ async def _send_fcm_push(identifier: str, title: str, body: str, data: Optional[
         rows = await db_mod.fetch_all(
             """SELECT f.fcm_token FROM fcm_tokens f
                JOIN accounts a ON a.device_id = f.device_id
-               WHERE a.identifier = :ident""",
+               WHERE a.identifier = :ident OR a.client_id = :ident""",
             {"ident": identifier},
         )
         if not rows:
@@ -148,13 +149,21 @@ async def get_accounts(device_id: str) -> List[Dict]:
     return out
 
 
-async def add_account(device_id: str, api_key: str, identifier: str, password: str, demo: bool = True) -> bool:
+async def add_account(device_id: str, api_key: str, identifier: str, password: str,
+                      demo: bool = True, client_id: Optional[str] = None) -> bool:
     _device_cache.pop(device_id, None)
     ident = (identifier or "").strip().lower()
+    cid = (client_id or "").strip() or None
     await ensure_device(device_id)
+    # Reuse the QFX account id across every login belonging to the same
+    # Capital.com customer so the account "merges" instead of multiplying.
     existing = await db_mod.fetch_one(
-        "SELECT device_id, account_id FROM accounts WHERE identifier = :id LIMIT 1",
-        {"id": ident},
+        """SELECT device_id, account_id FROM accounts
+           WHERE identifier = :id
+              OR (:cid IS NOT NULL AND client_id = :cid)
+           ORDER BY CASE WHEN identifier = :id THEN 0 ELSE 1 END
+           LIMIT 1""",
+        {"id": ident, "cid": cid},
     )
     account_id = (existing.get("account_id") if existing else None) or None
     if not account_id:
@@ -170,17 +179,34 @@ async def add_account(device_id: str, api_key: str, identifier: str, password: s
         await db_mod.execute(
             """UPDATE accounts
                SET device_id = :did, api_key = :ak, password = :pw, demo = :dm,
-                   account_id = COALESCE(account_id, :aid)
+                   account_id = COALESCE(account_id, :aid),
+                   client_id = COALESCE(:cid, client_id)
                WHERE identifier = :id""",
-            {"did": device_id, "ak": api_key, "pw": password, "dm": int(demo), "aid": account_id, "id": ident},
+            {"did": device_id, "ak": api_key, "pw": password, "dm": int(demo),
+             "aid": account_id, "cid": cid, "id": ident},
         )
     else:
         await db_mod.execute(
-            """INSERT INTO accounts (device_id, api_key, identifier, password, demo, account_id)
-               VALUES (:did, :ak, :id, :pw, :dm, :aid)""",
-            {"did": device_id, "ak": api_key, "id": ident, "pw": password, "dm": int(demo), "aid": account_id},
+            """INSERT INTO accounts (device_id, api_key, identifier, password, demo, account_id, client_id)
+               VALUES (:did, :ak, :id, :pw, :dm, :aid, :cid)""",
+            {"did": device_id, "ak": api_key, "id": ident, "pw": password,
+             "dm": int(demo), "aid": account_id, "cid": cid},
         )
-    await ensure_account_id(ident, device_id=device_id)
+    # Any other rows for this same customer (different email / device) also
+    # pick up the canonical client id so billing/notifications unify.
+    if cid:
+        try:
+            await db_mod.execute(
+                """UPDATE accounts SET client_id = :cid
+                   WHERE account_id = :aid AND (client_id IS NULL OR client_id = '')""",
+                {"cid": cid, "aid": account_id},
+            )
+        except Exception:
+            pass
+    identity.invalidate(ident)
+    if cid:
+        identity.invalidate(cid)
+    await ensure_account_id(ident, device_id=device_id, client_id=cid)
     return True
 
 
@@ -209,7 +235,7 @@ async def set_account_active(identifier: str, active: bool):
 
 async def get_account_by_identifier(identifier: str) -> Optional[Dict]:
     row = await db_mod.fetch_one(
-        "SELECT api_key, identifier, password, demo, active, account_id FROM accounts WHERE identifier = :id LIMIT 1",
+        "SELECT api_key, identifier, password, demo, active, account_id, client_id FROM accounts WHERE identifier = :id LIMIT 1",
         {"id": (identifier or "").strip().lower()},
     )
     return dict(row) if row else None
@@ -223,12 +249,15 @@ async def get_active_accounts() -> List[Dict]:
     return [dict(r) for r in rows]
 
 
-async def restore_device_by_capital_id(identifier: str, new_device_id: str) -> Optional[Dict]:
+async def restore_device_by_capital_id(identifier: str, new_device_id: str,
+                                       client_id: Optional[str] = None) -> Optional[Dict]:
     _device_cache.pop(new_device_id, None)
+    cid = (client_id or "").strip() or None
     old_device = await db_mod.fetch_one(
         """SELECT DISTINCT a.device_id FROM accounts a
-           WHERE a.identifier = :id AND a.device_id != :ndid""",
-        {"id": identifier, "ndid": new_device_id},
+           WHERE (a.identifier = :id OR (:cid IS NOT NULL AND a.client_id = :cid))
+             AND a.device_id != :ndid""",
+        {"id": identifier, "cid": cid, "ndid": new_device_id},
     )
     if old_device is None:
         return None
@@ -252,8 +281,8 @@ async def restore_device_by_capital_id(identifier: str, new_device_id: str) -> O
         )
     else:
         await db_mod.execute(
-            """INSERT INTO accounts (device_id, api_key, identifier, password, demo, active, account_id)
-               SELECT :ndid, api_key, identifier, password, demo, active, account_id FROM accounts
+            """INSERT INTO accounts (device_id, api_key, identifier, password, demo, active, account_id, client_id)
+               SELECT :ndid, api_key, identifier, password, demo, active, account_id, client_id FROM accounts
                WHERE device_id = :odid AND identifier NOT IN (
                    SELECT identifier FROM accounts WHERE device_id = :ndid2
                )""",
@@ -271,6 +300,7 @@ PERIOD_DAYS = 30
 
 
 async def _get_sub_record(identifier: str) -> Optional[Dict]:
+    identifier = await identity.canonicalize(identifier)
     row = await db_mod.fetch_one(
         "SELECT * FROM subscriptions WHERE identifier = :id", {"id": identifier}
     )
@@ -368,6 +398,7 @@ async def start_trial(identifier: str, balance: float) -> bool:
     """Create the 30-day trial record if none exists. Returns True when a new
     trial was actually created (callers decide whether to send the welcome
     email — the trial only begins when the user explicitly starts the bot)."""
+    identifier = await identity.canonicalize(identifier)
     existing = await _get_sub_record(identifier)
     if existing:
         return False
@@ -397,6 +428,7 @@ async def start_trial(identifier: str, balance: float) -> bool:
 
 
 async def get_subscription(identifier: str, current_balance: float = 0.0) -> Dict:
+    identifier = await identity.canonicalize(identifier)
     record = await _get_sub_record(identifier)
     now = datetime.utcnow()
 
@@ -608,12 +640,17 @@ def generate_account_id() -> str:
     return f"{ACCOUNT_ID_PREFIX}{secrets.randbelow(10 ** ACCOUNT_ID_DIGITS):0{ACCOUNT_ID_DIGITS}d}"
 
 
-async def ensure_account_id(identifier: str, device_id: Optional[str] = None) -> Optional[str]:
+async def ensure_account_id(identifier: str, device_id: Optional[str] = None,
+                            client_id: Optional[str] = None) -> Optional[str]:
     ident = (identifier or "").strip().lower()
     if not ident:
         return None
+    cid = (client_id or "").strip()
     params = {"id": ident}
     where = "identifier = :id"
+    if cid:
+        where = "(identifier = :id OR client_id = :cid)"
+        params["cid"] = cid
     if device_id:
         params["did"] = device_id
         where += " AND device_id = :did"
@@ -665,6 +702,7 @@ def _schedule_on_main(coro):
 
 async def create_notification(identifier: str, ntype: str, title: str, message: str, data: Optional[Dict] = None):
     import asyncio
+    identifier = await identity.canonicalize(identifier)
     nid = uuid.uuid4().hex
     values = {
         "nid": nid,
@@ -707,6 +745,7 @@ async def create_notification(identifier: str, ntype: str, title: str, message: 
 
 
 async def get_notifications(identifier: str, limit: int = 50) -> List[Dict]:
+    identifier = await identity.canonicalize(identifier)
     rows = await db_mod.fetch_all(
         """SELECT id, type, title, message, data, is_read, created_at
            FROM notifications WHERE identifier = :ident
@@ -724,6 +763,7 @@ async def mark_notification_read(notification_id: str):
 
 
 async def mark_all_notifications_read(identifier: str):
+    identifier = await identity.canonicalize(identifier)
     await db_mod.execute(
         "UPDATE notifications SET is_read = 1 WHERE identifier = :ident AND is_read = 0",
         {"ident": identifier},
@@ -731,6 +771,7 @@ async def mark_all_notifications_read(identifier: str):
 
 
 async def get_unread_notification_count(identifier: str) -> int:
+    identifier = await identity.canonicalize(identifier)
     row = await db_mod.fetch_one(
         "SELECT COUNT(*) as cnt FROM notifications WHERE identifier = :ident AND is_read = 0",
         {"ident": identifier},

@@ -106,8 +106,6 @@ class Bot:
                         max_hold_bars=int(pp.get("max_hold", 0)),
                         round_trip_price=float(pp.get("round_trip", 0.0)),
                         min_h1_bars=int(getattr(cfg, "PULL_MIN_H1_BARS", 30)),
-                        daily_target_r=float(pp.get("daily_target_r", 0.0)),
-                        daily_max_loss_r=float(pp.get("daily_max_loss_r", 0.0)),
                         pump_atr=float(pp.get("pump_atr", getattr(cfg, "PULL_PUMP_ATR", 0.5))),
                         bigalign_enabled=bool(pp.get("bigalign_enabled", False)),
                         bigalign_mult=float(pp.get("bigalign_mult", 1.0)),
