@@ -444,6 +444,30 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         dev = await ensure_device(device_id or "unknown")
         return {"accounts": [sanitize_account(a) for a in dev.get("accounts", [])]}
 
+    @app.post("/api/device/accounts/restore")
+    async def device_restore_account(request: Request, device_id: str = Header(None, alias="X-Device-Id")):
+        if not _db_ok():
+            return _no_db()
+        did = device_id or "unknown"
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        ident = str(payload.get("identifier") or payload.get("email") or "").strip().lower()
+        if not ident:
+            return JSONResponse(status_code=400, content={"error": "identifier required"})
+        dev = await ensure_device(did)
+        existing = next((a for a in dev.get("accounts", []) if str(a.get("identifier", "")).strip().lower() == ident), None)
+        if existing:
+            return {"ok": True, "restored": False, "account": sanitize_account(existing)}
+        restored = await restore_device_by_capital_id(ident, did, client_id=None)
+        if not restored:
+            return {"ok": True, "restored": False, "account": None}
+        acct = next((a for a in restored.get("accounts", []) if str(a.get("identifier", "")).strip().lower() == ident), None)
+        if acct is None and restored.get("accounts"):
+            acct = restored["accounts"][0]
+        return {"ok": True, "restored": True, "account": sanitize_account(acct) if acct else None}
+
     @app.post("/api/device/accounts")
     async def device_add_account(data: AddAccountRequest, request: Request, device_id: str = Header(None, alias="X-Device-Id")):
         if not _db_ok():
