@@ -254,7 +254,7 @@ PULL_ENGINE_ENABLED = {
     "US100": _env_bool("PULL_US100", True),
     "JP225": _env_bool("PULL_JP225", False),
     "DE40": _env_bool("PULL_DE40", False),
-    "US500": _env_bool("PULL_US500", False),
+    "US500": _env_bool("PULL_US500", True),
     "US30": _env_bool("PULL_US30", True),
 }
 PULL_M1_HISTORY_BARS = _env_int("PULL_M1_HISTORY_BARS", 8000)
