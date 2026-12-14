@@ -299,6 +299,32 @@ async def restore_device_by_capital_id(identifier: str, new_device_id: str,
 # ── Subscription / Trial / 30-Day Profit Tracking ─────────────────
 
 PERIOD_DAYS = 30
+TRIAL_BUSINESS_DAYS = 30
+
+
+def _add_business_days(start: datetime, days: int) -> datetime:
+    d = start
+    added = 0
+    while added < days:
+        d += timedelta(days=1)
+        if d.weekday() < 5:
+            added += 1
+    return d
+
+
+def _business_days_remaining(end: datetime, now: datetime) -> int:
+    if now >= end:
+        return 0
+    cur = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_day = end.replace(hour=0, minute=0, second=0, microsecond=0)
+    count = 0
+    while cur < end_day:
+        cur += timedelta(days=1)
+        if cur.weekday() < 5:
+            count += 1
+    # If we're on a business day before end but same-day boundary, count at least 0;
+    # include today as remaining when end is later today? keep simple.
+    return max(count, 0)
 
 
 async def _get_sub_record(identifier: str) -> Optional[Dict]:
@@ -440,9 +466,13 @@ async def _ensure_current_period(
 
 
 async def start_trial(identifier: str, balance: float) -> bool:
-    """Create the 30-day trial record if none exists. Returns True when a new
-    trial was actually created (callers decide whether to send the welcome
-    email — the trial only begins when the user explicitly starts the bot)."""
+    """Create the 30-business-day trial record if none exists.
+
+    Live accounts get a free 30-business-day trial (weekends excluded). Returns
+    True when a new trial was actually created (callers decide whether to send
+    the welcome email — the trial only begins when the user explicitly starts
+    the bot). Demo accounts are free/unlimited and never get a trial record.
+    """
     identifier = await identity.canonicalize(identifier)
     existing = await _get_sub_record(identifier)
     if existing:
@@ -451,7 +481,7 @@ async def start_trial(identifier: str, balance: float) -> bool:
     record = {
         "identifier": identifier,
         "first_connected_at": now.isoformat(),
-        "trial_end": (now + timedelta(days=30)).isoformat(),
+        "trial_end": _add_business_days(now, TRIAL_BUSINESS_DAYS).isoformat(),
         "subscribed": False,
         "subscription_end": None,
         "paid_amount": 0.0,
@@ -473,7 +503,7 @@ async def start_trial(identifier: str, balance: float) -> bool:
     return True
 
 
-async def get_subscription(identifier: str, current_balance: float = 0.0) -> Dict:
+async def get_subscription(identifier: str, current_balance: float = 0.0, demo: bool = False) -> Dict:
     identifier = await identity.canonicalize(identifier)
     record = await _get_sub_record(identifier)
     now = datetime.utcnow()
@@ -491,8 +521,25 @@ async def get_subscription(identifier: str, current_balance: float = 0.0) -> Dic
         "monthly_periods": [],
         "current_month_profit": 0.0,
         "current_month_fee": 0.0,
-        "demo": False,
+        "demo": bool(demo),
     }
+
+    # Demo accounts are free and unlimited — never gated by trial/fees.
+    if demo:
+        if record is None:
+            return empty
+        periods = record.get("monthly_periods", [])
+        current = periods[-1] if periods else {}
+        return {
+            **empty,
+            "is_new": False,
+            "trial_end": record.get("trial_end"),
+            "subscribed": record.get("subscribed", False),
+            "subscription_end": record.get("subscription_end"),
+            "monthly_periods": periods,
+            "current_month_profit": current.get("cumulative_profit", 0.0),
+            "current_month_fee": current.get("fee_15pct", 0.0),
+        }
 
     if record is None:
         return empty
@@ -540,7 +587,7 @@ async def get_subscription(identifier: str, current_balance: float = 0.0) -> Dic
     if trial_end_str:
         trial_end_dt = datetime.fromisoformat(trial_end_str)
         if now < trial_end_dt:
-            dr = (trial_end_dt - now).days
+            dr = _business_days_remaining(trial_end_dt, now)
             return {
                 "trial_active": True,
                 "trial_end": trial_end_str,
@@ -574,8 +621,8 @@ async def get_subscription(identifier: str, current_balance: float = 0.0) -> Dic
     }
 
 
-async def can_start_live(identifier: str, current_balance: float = 0.0) -> bool:
-    sub = await get_subscription(identifier, current_balance)
+async def can_start_live(identifier: str, current_balance: float = 0.0, demo: bool = False) -> bool:
+    sub = await get_subscription(identifier, current_balance, demo=demo)
     return sub["can_trade"]
 
 

@@ -120,8 +120,24 @@ class CapitalClient:
                     self._last_activity = time.time()
                     data = r.json()
                     # Canonical identity for billing/trial + account merging.
+                    # POST /session returns currentAccountId; GET /session returns
+                    # clientId (customer-level) per Capital.com Open API docs.
                     self.client_id = str(data.get("clientId") or "").strip() or None
                     self.current_account_id = str(data.get("currentAccountId") or "").strip() or None
+                    if not self.client_id:
+                        try:
+                            rs = self._session.get(
+                                f"{self.base_url}/api/v1/session",
+                                headers=self._auth_headers(),
+                                timeout=self._timeout,
+                            )
+                            if rs.ok:
+                                sd = rs.json() or {}
+                                self.client_id = str(sd.get("clientId") or "").strip() or None
+                                if not self.current_account_id:
+                                    self.current_account_id = str(sd.get("accountId") or sd.get("currentAccountId") or "").strip() or None
+                        except Exception:
+                            pass
                     self._prev_balance = data.get("accountInfo", {}).get("balance", 0)
                     self._last_order_error = ""
                     self._last_error_code = ""

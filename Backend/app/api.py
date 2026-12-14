@@ -634,7 +634,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         await email_service.set_email_prefs(ident, allow_email, allow_push, allow_marketing)
         if send_welcome and allow_email:
             try:
-                sub = await get_subscription(ident)
+                sub = await get_subscription(ident, demo=False)
                 await email_service.email_billing_welcome(ident, sub.get("trial_end") or "")
             except Exception as e:
                 logger.debug("Welcome email failed: %s", e)
@@ -666,8 +666,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             bal = 0.0
             if state_data and state_data.get("account") and not state_data["account"].get("error"):
                 bal = state_data["account"].get("balance", 0)
-            if not await can_start_live(ident, bal):
-                sub = await get_subscription(ident, bal)
+            if not await can_start_live(ident, bal, demo=demo):
+                sub = await get_subscription(ident, bal, demo=demo)
                 return JSONResponse(status_code=402, content={
                     "error": "Trial expired. Unpaid fees must be settled.",
                     "subscription": sub,
@@ -701,7 +701,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                         return 0.0
                     bal = await asyncio.to_thread(_fetch_balance)
                     trial_created = await start_trial(ident, bal)
-                    sub = await get_subscription(ident, bal)
+                    sub = await get_subscription(ident, bal, demo=demo)
                     if trial_created and sub.get("trial_end"):
                         _fire_async(email_service.email_billing_welcome(ident, sub.get("trial_end") or ""))
                     dr = sub.get("days_remaining", 30)
@@ -1239,9 +1239,9 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             state = bot_pool.get_state(ident)
             if state and state.get("account") and not state["account"].get("error"):
                 bal = state["account"].get("balance", 0)
-        sub = await get_subscription(ident, bal)
+        sub = await get_subscription(ident, bal, demo=demo)
         sub["demo"] = bool(demo)
-        if bot_pool:
+        if bot_pool and not demo:
             if not sub.get("can_trade") and sub.get("trial_end"):
                 bot_pool.add_log_once(ident, "Trial ended. Subscription required to continue trading.", "WARNING")
             elif sub.get("trial_active"):
@@ -1269,9 +1269,9 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             state = bot_pool.get_state(ident)
             if state and state.get("account") and not state["account"].get("error"):
                 bal = state["account"].get("balance", 0)
-        sub = await get_subscription(ident, bal)
+        sub = await get_subscription(ident, bal, demo=demo)
         sub["demo"] = bool(demo)
-        if bot_pool:
+        if bot_pool and not demo:
             if not sub.get("can_trade") and sub.get("trial_end"):
                 bot_pool.add_log_once(ident, "Trial ended. Subscription required to continue trading.", "WARNING")
             elif sub.get("trial_active"):
@@ -1297,7 +1297,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             state = bot_pool.get_state(ident)
             if state and state.get("account") and not state["account"].get("error"):
                 bal = state["account"].get("balance", 0)
-        sub = await get_subscription(ident, bal)
+        sub = await get_subscription(ident, bal, demo=demo)
         due = sub.get("unpaid_fees", sub.get("due_amount", 0))
         due_kobo = int(due * cfg.USD_TO_NGN_RATE * 100)
         if due_kobo < 5000:

@@ -7,7 +7,7 @@ from app.bot import Bot
 from app.bot_pool import BotPool
 from app import database as db_mod
 from app.database import init_db
-from app.subscription import get_active_accounts, can_start_live, start_trial, get_subscription
+from app.subscription import get_active_accounts, can_start_live, start_trial, get_subscription, get_account_by_identifier
 from app.failover import FailoverManager, HEARTBEAT_INTERVAL, OP_TIMEOUT
 from app import email_service
 import config as cfg
@@ -44,7 +44,7 @@ async def _try_start_user_bot(ident: str, api_key: str, password: str, demo: boo
         return
     if not demo:
         try:
-            if not await can_start_live(ident):
+            if not await can_start_live(ident, 0.0, demo=False):
                 bot.logger.warning(f"Skipping live account {ident}: subscription not active")
                 return
             await start_trial(ident, 0.0)
@@ -187,7 +187,10 @@ def _closed_today_pnl(state) -> float:
 async def _email_scheduler_one(ident: str, state=None):
     """Handle a single account's scheduled emails (best-effort, never raises)."""
     try:
-        sub = await get_subscription(ident)
+        acct = await get_account_by_identifier(ident)
+        if acct and bool(acct.get('demo', True)):
+            return
+        sub = await get_subscription(ident, demo=False)
     except Exception as e:
         bot.logger.debug(f"Email scheduler sub lookup failed for {ident}: {e}")
         return

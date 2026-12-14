@@ -278,7 +278,7 @@ class BotPool:
                         info = bot.client.get_account_info()
                         if info:
                             bal = info.get("balance", 0.0)
-                    return await can_start_live(orig_ident, bal)
+                    return await can_start_live(orig_ident, bal, demo=False)
                 except Exception:
                     return False
             bot.set_can_trade_callback(_sub_check)
