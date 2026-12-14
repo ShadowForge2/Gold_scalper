@@ -564,21 +564,24 @@ async def get_subscription(identifier: str, current_balance: float = 0.0, demo: 
         "trial_mode": "trade_days",
     }
 
-    # Demo accounts are free and unlimited — never gated by trial/fees.
+    # Demo accounts are free and unlimited - never gated by trial/fees.
     if demo:
-        if record is None:
-            return empty
-        periods = record.get("monthly_periods", [])
-        current = periods[-1] if periods else {}
         return {
             **empty,
-            "is_new": False,
-            "trial_end": record.get("trial_end"),
-            "subscribed": record.get("subscribed", False),
-            "subscription_end": record.get("subscription_end"),
-            "monthly_periods": periods,
-            "current_month_profit": current.get("cumulative_profit", 0.0),
-            "current_month_fee": current.get("fee_15pct", 0.0),
+            "is_new": record is None,
+            "demo": True,
+            "can_trade": True,
+            "trial_active": False,
+            "trial_end": None,
+            "subscribed": False,
+            "subscription_end": None,
+            "monthly_periods": [],
+            "current_month_profit": 0.0,
+            "current_month_fee": 0.0,
+            "unpaid_fees": 0.0,
+            "due_amount": 0.0,
+            "total_pnl": 0.0,
+            "total_deposits": 0.0,
         }
 
     if record is None:
