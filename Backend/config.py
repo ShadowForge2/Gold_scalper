@@ -103,7 +103,7 @@ SYMBOLS = [s.strip() for s in _env_str("SYMBOLS", "XAUUSD,US100,JP225,DE40,US500
 # Override via BLACKLIST_SYMBOLS (comma-separated) in the env.
 BLACKLIST_SYMBOLS = {
     s.strip().upper()
-    for s in _env_str("BLACKLIST_SYMBOLS", "DE40,JP225,US500").split(",")
+    for s in _env_str("BLACKLIST_SYMBOLS", "DE40,JP225").split(",")
     if s.strip()
 }
 
