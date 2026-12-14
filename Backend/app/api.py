@@ -1117,112 +1117,183 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not dev or not dev.get("accounts"):
             return {"points": []}
         ident = dev["accounts"][0]["identifier"]
-        state = bot_pool.get_state(ident)
-        if not state or not state.get("bot"):
-            return {"points": []}
-        bot_data = state["bot"]
+        state = bot_pool.get_state(ident) or {}
+        bot_data = (state.get("bot") or {}) if isinstance(state, dict) else {}
+        account = (state.get("account") or {}) if isinstance(state, dict) else {}
         starting = bot_data.get("starting_balance", 0) or 0
+        balance = account.get("balance", 0) or 0
+        now = datetime.utcnow()
+
+        snap_rows = []
+        try:
+            snap_rows = await db_mod.fetch_all(
+                "SELECT ts,balance,equity FROM equity_snapshots WHERE identifier = :id ORDER BY ts ASC",
+                {"id": ident},
+            ) or []
+        except Exception:
+            snap_rows = []
+
+        def _bucket_points(rows):
+            pts = []
+            if period == "yearly":
+                year_start = datetime(now.year, 1, 1)
+                bucket = {}
+                first_before = None
+                for r in rows:
+                    d = dict(r)
+                    ts = _parse_dt(d.get("ts"))
+                    if not ts:
+                        continue
+                    val = d.get("equity") if d.get("equity") is not None else d.get("balance")
+                    if ts < year_start:
+                        first_before = (ts, val); continue
+                    bucket[ts.strftime("%Y-%m")] = (ts, val)
+                if first_before:
+                    pts.append({"time": year_start.isoformat(), "balance": round(float(first_before[1] or 0), 2)})
+                elif bucket:
+                    pts.append({"time": year_start.isoformat(), "balance": round(float(next(iter(bucket.values()))[1] or 0), 2)})
+                for k in sorted(bucket.keys()):
+                    ts, val = bucket[k]
+                    pts.append({"time": datetime(ts.year, ts.month, 1).isoformat(), "balance": round(float(val or 0), 2)})
+            elif period == "monthly":
+                month_start = datetime(now.year, now.month, 1)
+                bucket = {}
+                first_before = None
+                for r in rows:
+                    d = dict(r)
+                    ts = _parse_dt(d.get("ts"))
+                    if not ts:
+                        continue
+                    val = d.get("equity") if d.get("equity") is not None else d.get("balance")
+                    if ts < month_start:
+                        first_before = (ts, val); continue
+                    bucket[ts.strftime("%Y-%m-%d")] = (ts, val)
+                if first_before:
+                    pts.append({"time": month_start.isoformat(), "balance": round(float(first_before[1] or 0), 2)})
+                for k in sorted(bucket.keys()):
+                    ts, val = bucket[k]
+                    pts.append({"time": datetime(ts.year, ts.month, ts.day).isoformat(), "balance": round(float(val or 0), 2)})
+            else:
+                bucket = {}
+                for r in rows:
+                    d = dict(r)
+                    ts = _parse_dt(d.get("ts"))
+                    if not ts:
+                        continue
+                    val = d.get("equity") if d.get("equity") is not None else d.get("balance")
+                    bucket[ts.strftime("%Y-%m-%d")] = (ts, val)
+                for k in sorted(bucket.keys()):
+                    ts, val = bucket[k]
+                    pts.append({"time": ts.isoformat(), "balance": round(float(val or 0), 2)})
+            return pts
+
+        points = _bucket_points(snap_rows) if snap_rows else []
+        if points:
+            live_val = account.get("equity") or balance
+            if live_val:
+                points.append({"time": now.isoformat(), "balance": round(float(live_val), 2)})
+            dedup = []
+            seen = set()
+            for pt in points:
+                k = pt.get("time")
+                if k in seen:
+                    dedup[-1] = pt
+                    continue
+                seen.add(k); dedup.append(pt)
+            result = {"points": dedup[-2000:]}
+            _poll_store(_poll_rate_key(request, device_id), result)
+            return result
+
+        # Fallback: reconstruct from persisted trade history (restart-safe).
         closed = bot_data.get("closed_trades", []) or []
+        try:
+            rows = await db_mod.fetch_all(
+                "SELECT ticket,profit,closed_at,balance FROM trade_history WHERE identifier = :id ORDER BY closed_at ASC LIMIT 5000",
+                {"id": ident},
+            ) or []
+            by_key = {str(t.get('ticket')) + '|' + str(t.get('closed_at')): t for t in closed}
+            for r in rows:
+                d = dict(r)
+                key = str(d.get('ticket')) + '|' + str(d.get('closed_at'))
+                by_key.setdefault(key, d)
+            closed = list(by_key.values())
+        except Exception:
+            pass
 
         sorted_closed = sorted(closed, key=lambda t: t.get("closed_at") or "")
-        points = []
-        running = starting
-        now = datetime.utcnow()
-        account = state.get("account") or {}
-        balance = account.get("balance", 0) or 0
+        if (not sorted_closed or starting <= 0) and balance > 0:
+            result = {"points": [{"time": now.isoformat(), "balance": round(float(balance), 2)}]}
+            _poll_store(_poll_rate_key(request, device_id), result)
+            return result
+        if not sorted_closed or starting <= 0:
+            return {"points": []}
 
-        dep_from_eq = datetime.utcnow() - timedelta(days=30)
-        if sorted_closed:
-            fd = _parse_dt(sorted_closed[0].get("closed_at", ""))
-            if fd:
-                dep_from_eq = fd
+        dep_from_eq = now - timedelta(days=30)
+        fd = _parse_dt(sorted_closed[0].get("closed_at", ""))
+        if fd:
+            dep_from_eq = fd
         try:
-            eq_deposits = await _net_deposits_for(ident, dep_from_eq, datetime.utcnow())
+            eq_deposits = await _net_deposits_for(ident, dep_from_eq, now)
         except Exception:
             eq_deposits = 0.0
-        live_equity = balance - eq_deposits
-
-        if not closed or starting <= 0:
-            if balance > 0:
-                return {"points": [{"time": now.isoformat(), "balance": round(balance, 2)}]}
-            return {"points": []}
+        live_equity = (balance - eq_deposits) if balance else 0
 
         if period == "yearly":
             year_start = datetime(now.year, 1, 1)
             year_start_str = year_start.strftime("%Y-%m-%d")
-            running = starting
-            balance_at_start = running
+            balance_at_start = starting
             for t in sorted_closed:
-                closed_at = t.get("closed_at", "")
-                if not closed_at:
-                    continue
-                if closed_at[:10] < year_start_str:
-                    balance_at_start += t.get("profit", 0)
-                running += t.get("profit", 0)
+                ca = t.get("closed_at", "")
+                if ca and ca[:10] < year_start_str:
+                    balance_at_start += float(t.get("profit", 0) or 0)
             monthly = {}
             running = starting
             for t in sorted_closed:
-                closed_at = t.get("closed_at", "")
-                if not closed_at:
+                ca = t.get("closed_at", "")
+                if not ca:
                     continue
-                running += t.get("profit", 0)
-                month_key = closed_at[:7]
-                monthly[month_key] = round(running, 2)
+                running += float(t.get("profit", 0) or 0)
+                monthly[ca[:7]] = round(running, 2)
             points.append({"time": year_start.isoformat(), "balance": round(balance_at_start, 2)})
             for m in sorted(monthly.keys()):
                 dt = datetime.fromisoformat(m + "-01")
                 if dt >= year_start:
                     points.append({"time": dt.isoformat(), "balance": monthly[m]})
-            if live_equity > 0:
-                points.append({"time": now.isoformat(), "balance": round(live_equity, 2)})
-
         elif period == "monthly":
             month_start = datetime(now.year, now.month, 1)
             month_start_str = month_start.strftime("%Y-%m-%d")
-            running = starting
-            balance_at_start = running
+            balance_at_start = starting
             for t in sorted_closed:
-                closed_at = t.get("closed_at", "")
-                if not closed_at:
-                    continue
-                if closed_at[:10] < month_start_str:
-                    balance_at_start += t.get("profit", 0)
-                running += t.get("profit", 0)
+                ca = t.get("closed_at", "")
+                if ca and ca[:10] < month_start_str:
+                    balance_at_start += float(t.get("profit", 0) or 0)
             running = starting
             daily = {}
             for t in sorted_closed:
-                closed_at = t.get("closed_at", "")
-                if not closed_at:
+                ca = t.get("closed_at", "")
+                if not ca:
                     continue
-                running += t.get("profit", 0)
-                day_key = closed_at[:10]
-                if day_key >= month_start.strftime("%Y-%m-%d"):
+                running += float(t.get("profit", 0) or 0)
+                day_key = ca[:10]
+                if day_key >= month_start_str:
                     daily[day_key] = round(running, 2)
-            if daily:
-                first_day = min(daily.keys())
-                if first_day > month_start.strftime("%Y-%m-%d"):
-                    points.append({"time": month_start.isoformat(), "balance": round(balance_at_start, 2)})
+            if daily and min(daily.keys()) > month_start_str:
+                points.append({"time": month_start.isoformat(), "balance": round(balance_at_start, 2)})
             for d in sorted(daily.keys()):
                 points.append({"time": d + "T00:00:00", "balance": daily[d]})
-            if live_equity > 0:
-                points.append({"time": now.isoformat(), "balance": round(live_equity, 2)})
-
         else:
             points.append({"time": sorted_closed[0].get("closed_at", ""), "balance": round(starting, 2)})
+            running = starting
             for t in sorted_closed:
-                running += t.get("profit", 0)
-                points.append({
-                    "time": t.get("closed_at", ""),
-                    "balance": round(running, 2),
-                })
-            if live_equity > 0:
-                points.append({"time": now.isoformat(), "balance": round(live_equity, 2)})
+                running += float(t.get("profit", 0) or 0)
+                points.append({"time": t.get("closed_at", ""), "balance": round(running, 2)})
+        if live_equity > 0:
+            points.append({"time": now.isoformat(), "balance": round(live_equity, 2)})
 
-        result = {"points": points}
+        result = {"points": points[-2000:]}
         _poll_store(_poll_rate_key(request, device_id), result)
         return result
 
-    # ── Subscription ─────────────────────────────────────────────
     @app.post("/api/device/trades/close_all")
     async def device_close_all(device_id: str = Header(None, alias="X-Device-Id")):
         if not _db_ok():
