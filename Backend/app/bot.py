@@ -2034,6 +2034,13 @@ class Bot:
 
         if any_opened:
             self._symbol_states[sym] = self.STATES["IN_TRADE"]
+            if not getattr(self, "_is_demo", False):
+                try:
+                    from app.subscription import record_trade_day
+                    ident = getattr(self, "_account_id", None) or cfg.CAPITAL_IDENTIFIER or "unknown"
+                    await record_trade_day(str(ident))
+                except Exception:
+                    pass
             self._symbol_event_start_ts[sym] = time.time()
             actual_fill = current_price
             fill_positions = [p for p in self.position_manager.open_positions if p.get("_symbol_code") == sym]

@@ -908,6 +908,23 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     "balance": balance,
                 })
             closed = bot_data.get("closed_trades", []) or []
+            # Merge persisted long-term history (survives restarts).
+            try:
+                rows = await db_mod.fetch_all(
+                    """SELECT ticket,symbol,direction,volume,entry_price,exit_price,profit,swap,opened_at,closed_at,exit_reason,score,balance
+                       FROM trade_history WHERE identifier = :id ORDER BY closed_at DESC LIMIT 1000""",
+                    {"id": ident},
+                )
+                by_key = {str(t.get('ticket')) + '|' + str(t.get('closed_at')): t for t in closed}
+                for r in rows or []:
+                    d = dict(r)
+                    key = str(d.get('ticket')) + '|' + str(d.get('closed_at'))
+                    if key not in by_key:
+                        d.setdefault('type', d.get('direction'))
+                        by_key[key] = d
+                closed = list(by_key.values())
+            except Exception:
+                pass
             for t in closed:
                 closed_at = t.get("closed_at", "")
                 trades.append({

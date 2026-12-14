@@ -299,6 +299,8 @@ async def restore_device_by_capital_id(identifier: str, new_device_id: str,
 # ── Subscription / Trial / 30-Day Profit Tracking ─────────────────
 
 PERIOD_DAYS = 30
+TRIAL_TRADE_DAYS_REQUIRED = 30
+# Legacy alias (calendar-based trials created before trade-day mode).
 TRIAL_BUSINESS_DAYS = 30
 
 
@@ -322,8 +324,6 @@ def _business_days_remaining(end: datetime, now: datetime) -> int:
         cur += timedelta(days=1)
         if cur.weekday() < 5:
             count += 1
-    # If we're on a business day before end but same-day boundary, count at least 0;
-    # include today as remaining when end is later today? keep simple.
     return max(count, 0)
 
 
@@ -465,13 +465,50 @@ async def _ensure_current_period(
         current["fee_15pct"] = round(profit * 0.15, 2) if profit > 0 else 0.0
 
 
-async def start_trial(identifier: str, balance: float) -> bool:
-    """Create the 30-business-day trial record if none exists.
+async def record_trade_day(identifier: str, when: Optional[datetime] = None) -> int:
+    """Record that a live trade was placed on this UTC day. Returns total qualifying days."""
+    identifier = await identity.canonicalize(identifier)
+    dt = when or datetime.utcnow()
+    day = dt.date().isoformat()
+    now = dt.isoformat()
+    try:
+        if db_mod._pg:
+            await db_mod.execute(
+                """INSERT INTO trial_trade_days (identifier, day, placed_at)
+                   VALUES (:id, :day, :ts)
+                   ON CONFLICT (identifier, day) DO NOTHING""",
+                {"id": identifier, "day": day, "ts": now},
+            )
+        else:
+            await db_mod.execute(
+                """INSERT OR IGNORE INTO trial_trade_days (identifier, day, placed_at)
+                   VALUES (:id, :day, :ts)""",
+                {"id": identifier, "day": day, "ts": now},
+            )
+    except Exception:
+        pass
+    return await get_trial_trade_day_count(identifier)
 
-    Live accounts get a free 30-business-day trial (weekends excluded). Returns
-    True when a new trial was actually created (callers decide whether to send
-    the welcome email — the trial only begins when the user explicitly starts
-    the bot). Demo accounts are free/unlimited and never get a trial record.
+
+async def get_trial_trade_day_count(identifier: str) -> int:
+    identifier = await identity.canonicalize(identifier)
+    row = await db_mod.fetch_one(
+        "SELECT COUNT(*) AS c FROM trial_trade_days WHERE identifier = :id",
+        {"id": identifier},
+    )
+    if not row:
+        return 0
+    return int(row.get("c") or 0)
+
+
+async def start_trial(identifier: str, balance: float) -> bool:
+    """Create the live trial record if none exists.
+
+    Live trial = 30 qualifying trading days. A day counts only when the bot
+    places at least one live trade on that account (recorded via
+    record_trade_day). Trial end is dynamic (no fixed calendar end).
+    Returns True when a new trial was actually created. Demo accounts are
+    free/unlimited and never get a trial record.
     """
     identifier = await identity.canonicalize(identifier)
     existing = await _get_sub_record(identifier)
@@ -481,7 +518,7 @@ async def start_trial(identifier: str, balance: float) -> bool:
     record = {
         "identifier": identifier,
         "first_connected_at": now.isoformat(),
-        "trial_end": _add_business_days(now, TRIAL_BUSINESS_DAYS).isoformat(),
+        "trial_end": None,
         "subscribed": False,
         "subscription_end": None,
         "paid_amount": 0.0,
@@ -522,6 +559,9 @@ async def get_subscription(identifier: str, current_balance: float = 0.0, demo: 
         "current_month_profit": 0.0,
         "current_month_fee": 0.0,
         "demo": bool(demo),
+        "trial_trade_days_used": 0,
+        "trial_trade_days_required": TRIAL_TRADE_DAYS_REQUIRED,
+        "trial_mode": "trade_days",
     }
 
     # Demo accounts are free and unlimited — never gated by trial/fees.
@@ -581,6 +621,9 @@ async def get_subscription(identifier: str, current_balance: float = 0.0, demo: 
                 "current_month_profit": current.get("cumulative_profit", 0.0),
                 "current_month_fee": current.get("fee_15pct", 0.0),
                 "demo": False,
+                "trial_trade_days_used": 0,
+                "trial_trade_days_required": TRIAL_TRADE_DAYS_REQUIRED,
+                "trial_mode": "subscription",
             }
 
     trial_end_str = record.get("trial_end")
@@ -602,7 +645,31 @@ async def get_subscription(identifier: str, current_balance: float = 0.0, demo: 
                 "current_month_profit": current.get("cumulative_profit", 0.0),
                 "current_month_fee": current.get("fee_15pct", 0.0),
                 "demo": False,
+                "trial_mode": "calendar",
             }
+
+    # Trade-day trial: a day counts only when bot placed >=1 live trade.
+    used_days = await get_trial_trade_day_count(identifier)
+    remaining_days = max(TRIAL_TRADE_DAYS_REQUIRED - used_days, 0)
+    if remaining_days > 0:
+        return {
+            "trial_active": True,
+            "trial_end": None,
+            "subscribed": False,
+            "subscription_end": None,
+            "due_amount": 0.0,
+            "unpaid_fees": 0.0,
+            "days_remaining": remaining_days,
+            "can_trade": True,
+            "is_new": False,
+            "monthly_periods": periods,
+            "current_month_profit": current.get("cumulative_profit", 0.0),
+            "current_month_fee": current.get("fee_15pct", 0.0),
+            "demo": False,
+            "trial_trade_days_used": used_days,
+            "trial_trade_days_required": TRIAL_TRADE_DAYS_REQUIRED,
+            "trial_mode": "trade_days",
+        }
 
     return {
         "trial_active": False,
@@ -618,6 +685,9 @@ async def get_subscription(identifier: str, current_balance: float = 0.0, demo: 
         "current_month_profit": current.get("cumulative_profit", 0.0),
         "current_month_fee": current.get("fee_15pct", 0.0),
         "demo": False,
+        "trial_trade_days_used": used_days,
+        "trial_trade_days_required": TRIAL_TRADE_DAYS_REQUIRED,
+        "trial_mode": "trade_days",
     }
 
 

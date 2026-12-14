@@ -55,7 +55,12 @@ class BotPool:
             loop = asyncio.new_event_loop()
             bot = Bot(logger=BotLogger(f"Bot-{ident[:8]}"))
             bot._account_id = ident
+            bot._is_demo = bool(demo)
             bot._state_file = os.path.join(STATE_DIR, f"{ident}.json")
+            try:
+                bot.position_manager.owner_identifier = ident
+            except Exception:
+                pass
 
             self._bots[ident] = bot
             self._loops[ident] = loop
@@ -126,6 +131,38 @@ class BotPool:
             with self._lock:
                 self._state_cache[ident] = data
                 self._state_cache_ts[ident] = now
+            # Best-effort equity snapshot for long-term analytics.
+            try:
+                last = getattr(self, '_last_equity_snap_ts', {}).get(ident, 0)
+                if now - float(last) >= 60:
+                    acct = (data.get('account') or {}) if isinstance(data, dict) else {}
+                    bal = float(acct.get('balance') or 0)
+                    eq = float(acct.get('equity') or bal or 0)
+                    pnl = float(acct.get('pnl') or (eq - bal) or 0)
+                    if bal > 0:
+                        if not hasattr(self, '_last_equity_snap_ts'):
+                            self._last_equity_snap_ts = {}
+                        self._last_equity_snap_ts[ident] = now
+                        import asyncio
+                        from app import database as dbm
+                        payload = {"identifier": ident, "ts": datetime.utcnow().isoformat(), "balance": bal, "equity": eq, "pnl": pnl}
+                        async def _save_snap(p=payload):
+                            try:
+                                await dbm.execute(
+                                    """INSERT INTO equity_snapshots (identifier,ts,balance,equity,pnl)
+                                       VALUES (:identifier,:ts,:balance,:equity,:pnl)
+                                       ON CONFLICT(identifier,ts) DO NOTHING""",
+                                    p,
+                                )
+                            except Exception:
+                                pass
+                        try:
+                            loop = asyncio.get_running_loop()
+                            loop.create_task(_save_snap())
+                        except RuntimeError:
+                            pass
+            except Exception:
+                pass
             return data
         except (json.JSONDecodeError, IOError):
             return None

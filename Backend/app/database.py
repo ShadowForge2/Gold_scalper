@@ -127,6 +127,46 @@ CREATE TABLE IF NOT EXISTS processed_payments (
 )
 """
 
+CREATE_TRIAL_TRADE_DAYS = """
+CREATE TABLE IF NOT EXISTS trial_trade_days (
+    identifier TEXT NOT NULL,
+    day TEXT NOT NULL,
+    placed_at TEXT NOT NULL,
+    PRIMARY KEY (identifier, day)
+)
+"""
+
+CREATE_TRADE_HISTORY = """
+CREATE TABLE IF NOT EXISTS trade_history (
+    identifier TEXT NOT NULL,
+    ticket TEXT NOT NULL,
+    symbol TEXT,
+    direction TEXT,
+    volume REAL,
+    entry_price REAL,
+    exit_price REAL,
+    profit REAL,
+    swap REAL,
+    opened_at TEXT,
+    closed_at TEXT,
+    exit_reason TEXT,
+    score REAL,
+    balance REAL,
+    PRIMARY KEY (identifier, ticket, closed_at)
+)
+"""
+
+CREATE_EQUITY_SNAPSHOTS = """
+CREATE TABLE IF NOT EXISTS equity_snapshots (
+    identifier TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    balance REAL NOT NULL,
+    equity REAL NOT NULL,
+    pnl REAL NOT NULL,
+    PRIMARY KEY (identifier, ts)
+)
+"""
+
 CREATE_NOTIFICATIONS_PG = """
 CREATE TABLE IF NOT EXISTS notifications (
     id TEXT PRIMARY KEY,
@@ -213,6 +253,15 @@ async def _try_sqlite() -> bool:
         await database.connect()
         for sql in ALL_TABLES_SQLITE:
             await database.execute(sql)
+        for _sql in [
+            "CREATE INDEX IF NOT EXISTS idx_trial_trade_days_ident ON trial_trade_days(identifier)",
+            "CREATE INDEX IF NOT EXISTS idx_trade_history_ident_closed ON trade_history(identifier, closed_at)",
+            "CREATE INDEX IF NOT EXISTS idx_equity_snapshots_ident_ts ON equity_snapshots(identifier, ts)",
+        ]:
+            try:
+                await database.execute(_sql)
+            except Exception:
+                pass
         return True
     except Exception:
         return False
@@ -246,6 +295,15 @@ async def init_db():
                     await db.execute("CREATE INDEX IF NOT EXISTS idx_accounts_client_id ON accounts(client_id)")
                 except Exception:
                     pass
+                for _sql in [
+                    "CREATE INDEX IF NOT EXISTS idx_trial_trade_days_ident ON trial_trade_days(identifier)",
+                    "CREATE INDEX IF NOT EXISTS idx_trade_history_ident_closed ON trade_history(identifier, closed_at)",
+                    "CREATE INDEX IF NOT EXISTS idx_equity_snapshots_ident_ts ON equity_snapshots(identifier, ts)",
+                ]:
+                    try:
+                        await db.execute(_sql)
+                    except Exception:
+                        pass
                 database = db
                 # Enable Supabase Realtime on notifications table
                 try:
@@ -298,3 +356,12 @@ async def init_db():
         await database.execute("ALTER TABLE monthly_periods ADD COLUMN net_deposits REAL DEFAULT 0.0")
     except Exception:
         pass
+    for _sql in [
+        "CREATE INDEX IF NOT EXISTS idx_trial_trade_days_ident ON trial_trade_days(identifier)",
+        "CREATE INDEX IF NOT EXISTS idx_trade_history_ident_closed ON trade_history(identifier, closed_at)",
+        "CREATE INDEX IF NOT EXISTS idx_equity_snapshots_ident_ts ON equity_snapshots(identifier, ts)",
+    ]:
+        try:
+            await database.execute(_sql)
+        except Exception:
+            pass
