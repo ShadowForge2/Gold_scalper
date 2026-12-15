@@ -153,10 +153,12 @@ async def _restore_user_bots():
     try:
         accounts = await get_active_accounts()
         scheduled = 0
+        seen = set()
         for acct in accounts:
             ident = str(acct.get("identifier") or "").strip().lower()
-            if not ident:
+            if not ident or ident in seen:
                 continue
+            seen.add(ident)
             if bot_pool.is_running(ident):
                 continue
             _fire_task(
@@ -313,9 +315,13 @@ async def restore_watchdog_loop():
                         await asyncio.sleep(60)
                         continue
                 accounts = await get_active_accounts()
+                seen = set()
                 for acct in accounts:
                     ident = str(acct.get("identifier") or "").strip().lower()
-                    if not ident or bot_pool.is_running(ident):
+                    if not ident or ident in seen:
+                        continue
+                    seen.add(ident)
+                    if bot_pool.is_running(ident):
                         continue
                     bot.logger.info(f"Watchdog: restoring inactive bot for {ident}")
                     _fire_task(

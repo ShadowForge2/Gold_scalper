@@ -256,45 +256,49 @@ async def restore_device_by_capital_id(identifier: str, new_device_id: str,
                                        client_id: Optional[str] = None) -> Optional[Dict]:
     _device_cache.pop(new_device_id, None)
     cid = (client_id or "").strip() or None
-    old_device = await db_mod.fetch_one(
-        """SELECT DISTINCT a.device_id FROM accounts a
-           WHERE (a.identifier = :id OR (:cid IS NOT NULL AND a.client_id = :cid))
-             AND a.device_id != :ndid""",
-        {"id": identifier, "cid": cid, "ndid": new_device_id},
+    ident = (identifier or "").strip().lower()
+    source = await db_mod.fetch_one(
+        """SELECT device_id, api_key, identifier, password, demo, active, account_id, client_id
+           FROM accounts
+           WHERE (identifier = :id OR (:cid IS NOT NULL AND client_id = :cid))
+             AND device_id != :ndid
+           ORDER BY active DESC
+           LIMIT 1""",
+        {"id": ident, "cid": cid, "ndid": new_device_id},
     )
-    if old_device is None:
+    if source is None:
         return None
 
-    old_did = old_device["device_id"]
-    _device_cache.pop(old_did, None)
-
+    await ensure_device(new_device_id)
     existing = await db_mod.fetch_one(
-        "SELECT 1 FROM devices WHERE device_id = :did", {"did": new_device_id}
+        "SELECT 1 FROM accounts WHERE device_id = :ndid AND identifier = :id",
+        {"ndid": new_device_id, "id": ident},
     )
+    if existing is not None:
+        return await get_device(new_device_id, force=True)
 
-    if existing is None:
-        now = datetime.utcnow().isoformat()
-        await db_mod.execute(
-            "UPDATE devices SET device_id = :ndid, restored_from = :old WHERE device_id = :odid",
-            {"ndid": new_device_id, "old": old_did, "odid": old_did},
+    account_id = None
+    for _ in range(20):
+        candidate = generate_account_id()
+        exists = await db_mod.fetch_one(
+            "SELECT 1 FROM accounts WHERE account_id = :aid LIMIT 1", {"aid": candidate}
         )
-        await db_mod.execute(
-            "UPDATE accounts SET device_id = :ndid WHERE device_id = :odid",
-            {"ndid": new_device_id, "odid": old_did},
-        )
-    else:
-        await db_mod.execute(
-            """INSERT INTO accounts (device_id, api_key, identifier, password, demo, active, account_id, client_id)
-               SELECT :ndid, api_key, identifier, password, demo, active, account_id, client_id FROM accounts
-               WHERE device_id = :odid AND identifier NOT IN (
-                   SELECT identifier FROM accounts WHERE device_id = :ndid2
-               )""",
-            {"ndid": new_device_id, "odid": old_did, "ndid2": new_device_id},
-        )
-        await db_mod.execute("DELETE FROM devices WHERE device_id = :odid", {"odid": old_did})
-        await db_mod.execute("DELETE FROM accounts WHERE device_id = :odid", {"odid": old_did})
+        if not exists:
+            account_id = candidate
+            break
+    if account_id is None:
+        account_id = generate_account_id()
 
-    return await get_device(new_device_id)
+    await db_mod.execute(
+        """INSERT INTO accounts (device_id, api_key, identifier, password, demo, active, account_id, client_id)
+           VALUES (:ndid, :ak, :id, :pw, :dm, :act, :aid, :cid)""",
+        {"ndid": new_device_id, "ak": source["api_key"], "id": ident,
+         "pw": source["password"], "dm": int(source.get("demo", True)),
+         "act": int(source.get("active", 0)), "aid": account_id,
+         "cid": source.get("client_id") or cid},
+    )
+    identity.invalidate(ident)
+    return await get_device(new_device_id, force=True)
 
 
 # ── Subscription / Trial / 30-Day Profit Tracking ─────────────────

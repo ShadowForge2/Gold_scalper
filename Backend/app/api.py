@@ -722,7 +722,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         demo = acct.get("demo", True)
 
         if await asyncio.to_thread(bot_pool.is_running, ident):
-            return JSONResponse(status_code=400, content={"error": "Bot already running for this account"})
+            await set_account_active(ident, True)
+            return {"message": "Bot already running for this account", "already_running": True}
 
         if not demo:
             state_data = await asyncio.to_thread(bot_pool.get_state, ident)
