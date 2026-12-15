@@ -78,10 +78,12 @@ services:
       # Never trade these pairs with the pull strategy (sweep: they fail under
       # realistic fills). Excluded from the scan universe + no entry engine.
       - key: BLACKLIST_SYMBOLS
-        value: "DE40,JP225,US500"
+        value: "DE40,JP225"
       - key: PULL_XAUUSD
         value: "true"
       - key: PULL_US100
+        value: "true"
+      - key: PULL_US500
         value: "true"
       - key: PULL_US30
         value: "true"

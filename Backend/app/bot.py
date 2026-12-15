@@ -352,6 +352,9 @@ class Bot:
         """Log the resolved epic + market status for every configured symbol."""
         try:
             for sym in self.symbols:
+                if self._is_blacklisted(sym):
+                    self.logger.info(f"[{sym}] Skipped (blacklisted)")
+                    continue
                 info = self.client.get_symbol_info(sym)
                 if info is None:
                     self.logger.warning(

@@ -11,9 +11,9 @@ per-symbol state machine so the bot can trade it live:
   EXIT  : the exit is a BANKER — it banks as much of the move as possible and
           never sits through a retracement waiting for the market to come back.
           Three profit-driven exits, no time kill:
-            * pump_tip   — a single M5 candle whose favourable body >= pump_atr
-                           x ATR is a surge that may never return: bank it at
-                           that candle's close (fires whether in profit or not).
+            * pump_tip   - a single M5 candle whose favourable body >= pump_atr
+                           x ATR is a profit surge that may never return: bank it at
+                           that candle's close (only when already profitable).
             * signal_flip— a valid pull setup fires in the OPPOSITE direction
                            (the mirrored entry trigger): the trend opposed us,
                            so bank now.
@@ -110,8 +110,8 @@ class PullPrevH1Scalper:
         # changing with the market (used when the broker disaster stop fires).
         self.disaster_reeval_atr = float(disaster_reeval_atr)
         # PUMP_ATR: a single M5 candle whose favorable body exceeds this multiple
-        # of the H1 ATR is a sudden pump — exit at that candle's close to capture
-        # the tip instead of waiting for a retrace.
+        # of the H1 ATR is a sudden profit surge - exit at that candle's close to
+        # capture the tip (only when the trade is profitable).
         self.pump_atr = float(pump_atr)
 
         # M1 cache (naive UTC, sorted, deduped); M5/H1 resampled on demand.
@@ -478,10 +478,10 @@ class PullPrevH1Scalper:
         wave = (self._run_ext - self._entry) * dirn
         back = (self._run_ext - bc) * dirn
         # Sudden-pump tip exit: a single M5 candle whose favorable body exceeds
-        # pump_atr * ATR is treated as the tip of a spike — exit at that close
-        # immediately instead of waiting for a retrace.
+        # pump_atr * ATR is treated as a profit surge - bank it at that close
+        # only when the trade is already profitable.
         body = (float(row["close"]) - float(row["open"])) * dirn
-        if self._atr > 0 and body >= self.pump_atr * self._atr:
+        if self._atr > 0 and body >= self.pump_atr * self._atr and (bc - self._entry) * dirn > 0:
             self._pending = {"type": "exit", "reason": "pump_tip", "price": bc}
             return
         if wave > 0 and back >= self.trail_r * wave:
