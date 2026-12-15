@@ -140,7 +140,8 @@ async def get_device(device_id: str, force: bool = False) -> Optional[Dict]:
 
 async def get_accounts(device_id: str) -> List[Dict]:
     rows = await db_mod.fetch_all(
-        "SELECT * FROM accounts WHERE device_id = :did", {"did": device_id}
+        "SELECT * FROM accounts WHERE device_id = :did ORDER BY active DESC, rowid DESC",
+        {"did": device_id},
     )
     out = [dict(r) for r in rows]
     for a in out:
