@@ -466,6 +466,43 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         dev = await ensure_device(device_id or "unknown")
         return {"accounts": [sanitize_account(a) for a in dev.get("accounts", [])]}
 
+    async def _auto_start_saved_account(acct: Optional[Dict]) -> Dict[str, object]:
+        out = {"auto_started": False, "already_running": False}
+        if not bot_pool or not acct:
+            return out
+        ident = str(acct.get("identifier") or "").strip().lower()
+        if not ident:
+            return out
+        if not bool(acct.get("active", False)):
+            return out
+        if await asyncio.to_thread(bot_pool.is_running, ident):
+            out["already_running"] = True
+            return out
+        result = await asyncio.to_thread(
+            bot_pool.start,
+            identifier=ident,
+            api_key=acct.get("api_key"),
+            password=acct.get("password"),
+            demo=bool(acct.get("demo", True)),
+            skip_validation=True,
+        )
+        if result.get("success"):
+            await set_account_active(ident, True)
+            out["auto_started"] = True
+            if not bool(acct.get("demo", True)):
+                try:
+                    bal = 0.0
+                    state_data = await asyncio.to_thread(bot_pool.get_state, ident)
+                    if state_data and state_data.get("account") and not state_data["account"].get("error"):
+                        bal = float(state_data["account"].get("balance", 0) or 0)
+                    await start_trial(ident, bal)
+                except Exception as e:
+                    logger.warning("Auto-start trial sync failed for %s: %s", ident, e)
+            bot_pool.add_log(ident, "Account restored and auto-started.", "INFO")
+        elif result.get("error") != "Bot already running for this account":
+            logger.warning("Auto-start after restore failed for %s: %s", ident, result.get("error"))
+        return out
+
     @app.post("/api/device/accounts/restore")
     async def device_restore_account(request: Request, device_id: str = Header(None, alias="X-Device-Id")):
         if not _db_ok():
@@ -481,14 +518,16 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         dev = await ensure_device(did)
         existing = next((a for a in dev.get("accounts", []) if str(a.get("identifier", "")).strip().lower() == ident), None)
         if existing:
-            return {"ok": True, "restored": False, "account": sanitize_account(existing)}
+            start_state = await _auto_start_saved_account(existing)
+            return {"ok": True, "restored": False, "account": sanitize_account(existing), **start_state}
         restored = await restore_device_by_capital_id(ident, did, client_id=None)
         if not restored:
-            return {"ok": True, "restored": False, "account": None}
+            return {"ok": True, "restored": False, "account": None, "auto_started": False, "already_running": False}
         acct = next((a for a in restored.get("accounts", []) if str(a.get("identifier", "")).strip().lower() == ident), None)
         if acct is None:
             acct = _pick_account(restored)
-        return {"ok": True, "restored": True, "account": sanitize_account(acct) if acct else None}
+        start_state = await _auto_start_saved_account(acct)
+        return {"ok": True, "restored": True, "account": sanitize_account(acct) if acct else None, **start_state}
 
     @app.post("/api/device/accounts")
     async def device_add_account(data: AddAccountRequest, request: Request, device_id: str = Header(None, alias="X-Device-Id")):
@@ -526,7 +565,9 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     await add_account(did, data.api_key, ident, data.password, data.demo,
                                       client_id=existing.get("client_id"))
                     dev_now = await get_device(did, force=True) or dev
-                    return {"success": True, "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])], "already_saved": True}
+                    acct_now = next((a for a in (dev_now.get("accounts") or []) if str(a.get("identifier", "")).strip().lower() == ident), None)
+                    start_state = await _auto_start_saved_account(acct_now)
+                    return {"success": True, "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])], "already_saved": True, **start_state}
 
         if existing is None:
             saved = await get_account_by_identifier(ident)
@@ -538,7 +579,9 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 await add_account(did, data.api_key, ident, data.password, data.demo,
                                   client_id=saved.get("client_id"))
                 dev_now = await get_device(did, force=True) or dev
-                return {"success": True, "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])], "already_saved": True}
+                acct_now = next((a for a in (dev_now.get("accounts") or []) if str(a.get("identifier", "")).strip().lower() == ident), None)
+                start_state = await _auto_start_saved_account(acct_now)
+                return {"success": True, "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])], "already_saved": True, **start_state}
 
         def _validate_creds():
             c = CapitalClient()

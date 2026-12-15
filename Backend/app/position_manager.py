@@ -1,6 +1,6 @@
-import time
+﻿import time
 from typing import List, Dict, Optional, Any
-from datetime import datetime
+from datetime import datetime, timezone
 import config as cfg
 
 
@@ -16,6 +16,10 @@ class PositionManager:
         self._closed_tickets: Dict[str, float] = {}
         self.closed_history: List[Dict] = []
         self._event_start_ts: Optional[float] = None
+        self._db_today_realized: float = 0.0
+        self._db_today_date: Optional[str] = None
+        self._db_today_loaded_at: float = 0.0
+        self._db_today_loading: bool = False
 
     def note_closed(self, pos_data: Dict, exit_reason: str = "", score: float = 0.0, balance: float = 0.0) -> None:
         ticket = pos_data.get("ticket")
@@ -44,7 +48,7 @@ class PositionManager:
             self.closed_history = self.closed_history[-400:]
         # Persist closed trade for long-term analytics (best-effort).
         try:
-            import asyncio, threading
+            import asyncio
             from app import database as dbm
             ident = (
                 getattr(self, 'owner_identifier', None)
@@ -76,6 +80,8 @@ class PositionManager:
                            ON CONFLICT(identifier,ticket,closed_at) DO NOTHING""",
                         row,
                     )
+                    # refresh today's realized PnL after persisting
+                    self._db_today_loaded_at = 0.0
                 except Exception:
                     pass
             try:
@@ -84,6 +90,59 @@ class PositionManager:
             except RuntimeError:
                 pass
         except Exception:
+            pass
+
+    def _todays_closed_pnl_memory(self) -> float:
+        today = datetime.utcnow().date().isoformat()
+        total = 0.0
+        for h in self.closed_history:
+            closed_at = str(h.get("closed_at") or "")
+            if closed_at.startswith(today):
+                total += float(h.get("profit", 0) or 0)
+        return total
+
+    def _schedule_today_pnl_load(self, today: str) -> None:
+        now = time.time()
+        if self._db_today_loading:
+            return
+        if self._db_today_date == today and (now - self._db_today_loaded_at) < 30:
+            return
+        ident = (
+            getattr(self, 'owner_identifier', None)
+            or getattr(self.client, 'canonical_identifier', None)
+            or getattr(self.client, 'identifier', None)
+            or ''
+        )
+        if not ident:
+            return
+        try:
+            import asyncio
+            from app import database as dbm
+        except Exception:
+            return
+
+        async def _load():
+            self._db_today_loading = True
+            try:
+                row = await dbm.fetch_one(
+                    """SELECT COALESCE(SUM(profit), 0) AS pnl
+                       FROM trade_history
+                       WHERE identifier = :id AND closed_at >= :start AND closed_at < :end""",
+                    {"id": str(ident), "start": today + "T00:00:00", "end": today + "T23:59:59.999999"},
+                )
+                if row:
+                    self._db_today_realized = float(row.get("pnl") or 0.0)
+                    self._db_today_date = today
+                    self._db_today_loaded_at = time.time()
+            except Exception:
+                pass
+            finally:
+                self._db_today_loading = False
+
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(_load())
+        except RuntimeError:
             pass
 
     def refresh(self, symbols: list = None) -> Dict:
@@ -117,7 +176,21 @@ class PositionManager:
         ]
         event_closed_pnl = sum(p.get("profit", 0) for p in event_closed)
         self.event_pnl = open_pnl + event_closed_pnl
-        self.daily_pnl = self.client.get_total_daily_pnl(self.magic) or 0.0
+
+        today = datetime.utcnow().date().isoformat()
+        if self._db_today_date != today:
+            self._db_today_realized = 0.0
+            self._db_today_date = today
+            self._db_today_loaded_at = 0.0
+        self._schedule_today_pnl_load(today)
+        # Prefer DB-backed today's realized PnL (survives restarts), fall back to in-memory.
+        mem_today = self._todays_closed_pnl_memory()
+        realized_today = self._db_today_realized if self._db_today_loaded_at > 0 else mem_today
+        # If memory has more (just-closed not yet in DB), use memory.
+        if abs(mem_today) > abs(realized_today):
+            realized_today = mem_today
+        self.daily_pnl = realized_today + open_pnl
+
         self.in_event = len(self.open_positions) > 0
         self.open_count = len(self.open_positions)
         return self.summary()
@@ -142,15 +215,3 @@ class PositionManager:
         buys = sum(1 for p in self.open_positions if p.get("type") == "BUY")
         sells = sum(1 for p in self.open_positions if p.get("type") == "SELL")
         return {"BUY": buys, "SELL": sells}
-
-    def get_average_entry(self, direction: str) -> Optional[float]:
-        dir_positions = [
-            p for p in self.open_positions if p.get("type") == direction
-        ]
-        if not dir_positions:
-            return None
-        total_vol = sum(p.get("volume", 0) for p in dir_positions)
-        if total_vol == 0:
-            return None
-        weighted = sum(p.get("price_open", 0) * p.get("volume", 0) for p in dir_positions)
-        return weighted / total_vol
