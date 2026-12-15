@@ -39,7 +39,7 @@ def _fire_task(coro, name: str = "task"):
     return task
 
 
-async def _try_start_user_bot(ident: str, api_key: str, password: str, demo: bool):
+async def _try_start_user_bot(ident: str, api_key: str, password: str, demo: bool, retries: int = 3):
     if bot_pool.is_running(ident):
         return
     if not demo:
@@ -50,11 +50,18 @@ async def _try_start_user_bot(ident: str, api_key: str, password: str, demo: boo
             await start_trial(ident, 0.0)
         except Exception as e:
             bot.logger.warning(f"Sub check failed for {ident}: {e}. Will still attempt.")
-    result = bot_pool.start(identifier=ident, api_key=api_key, password=password, demo=demo)
-    if result["success"]:
-        bot.logger.info(f"Restored user bot: {ident}")
-    else:
-        bot.logger.warning(f"Failed to restore user bot {ident}: {result.get('error', 'unknown')}")
+    for attempt in range(1, retries + 1):
+        result = bot_pool.start(identifier=ident, api_key=api_key, password=password, demo=demo)
+        if result["success"]:
+            bot.logger.info(f"Restored user bot: {ident}")
+            return
+        err = str(result.get("error", "unknown"))
+        if "already running" in err.lower():
+            return
+        bot.logger.warning(f"Restore attempt {attempt}/{retries} failed for {ident}: {err}")
+        if attempt < retries:
+            await asyncio.sleep(min(10 * attempt, 30))
+    bot.logger.error(f"Failed to restore user bot {ident} after {retries} attempts")
 
 
 async def startup_db():
@@ -145,18 +152,27 @@ async def _restore_user_bots():
         return
     try:
         accounts = await get_active_accounts()
+        scheduled = 0
         for acct in accounts:
+            ident = str(acct.get("identifier") or "").strip().lower()
+            if not ident:
+                continue
+            if bot_pool.is_running(ident):
+                continue
             _fire_task(
                 _try_start_user_bot(
-                    ident=acct["identifier"],
+                    ident=ident,
                     api_key=acct["api_key"],
                     password=acct["password"],
                     demo=bool(acct.get("demo", True)),
                 ),
-                name=f"user_bot_{acct.get('identifier', '?')}",
+                name=f"user_bot_{ident}",
             )
-        if accounts:
-            bot.logger.info(f"Scheduled {len(accounts)} user bot(s) for restoration")
+            scheduled += 1
+        if scheduled:
+            bot.logger.info(f"Scheduled {scheduled} user bot(s) for restoration")
+        else:
+            bot.logger.info("No user bots to restore")
     except Exception as e:
         bot.logger.warning(f"Failed to restore user bots: {e}")
 
@@ -282,6 +298,41 @@ async def email_scheduler_loop():
             bot.logger.error(f"Email scheduler loop failed: {e}")
         await asyncio.sleep(_EMAIL_SCHEDULE_INTERVAL_SEC)
 
+async def restore_watchdog_loop():
+    # Re-ensure active DB accounts are running after restarts/transient failures.
+    await asyncio.sleep(60)
+    while True:
+        try:
+            if _db_connected:
+                if failover.enabled:
+                    try:
+                        if not await failover.can_trade():
+                            await asyncio.sleep(60)
+                            continue
+                    except Exception:
+                        await asyncio.sleep(60)
+                        continue
+                accounts = await get_active_accounts()
+                for acct in accounts:
+                    ident = str(acct.get("identifier") or "").strip().lower()
+                    if not ident or bot_pool.is_running(ident):
+                        continue
+                    bot.logger.info(f"Watchdog: restoring inactive bot for {ident}")
+                    _fire_task(
+                        _try_start_user_bot(
+                            ident=ident,
+                            api_key=acct["api_key"],
+                            password=acct["password"],
+                            demo=bool(acct.get("demo", True)),
+                        ),
+                        name=f"watchdog_bot_{ident}",
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            bot.logger.debug(f"Restore watchdog error: {e}")
+        await asyncio.sleep(60)
+
 
 app = create_app(bot, bot_pool=bot_pool, db_check=is_db_connected)
 
@@ -308,6 +359,7 @@ async def startup():
         _fire_task(bot.run(), name="bot.run")
     if _db_connected:
         _fire_task(email_scheduler_loop(), name="email.scheduler")
+        _fire_task(restore_watchdog_loop(), name="restore.watchdog")
         if failover.enabled:
             bot.logger.info("FAILOVER enabled — user bots start only on lease leadership")
         else:

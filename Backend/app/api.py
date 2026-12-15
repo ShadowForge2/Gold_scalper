@@ -701,7 +701,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         accounts = dev.get("accounts", [])
         if not accounts:
             return JSONResponse(status_code=400, content={"error": "No accounts saved"})
-        acct = _pick_account(dev) or accounts[0]
+        acct = _pick_account(dev)
         ident = str(acct.get("identifier") or "")
         demo = acct.get("demo", True)
 
@@ -779,7 +779,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         accounts = dev.get("accounts", [])
         if not accounts:
             return {"message": "No accounts to stop"}
-        acct = _pick_account(dev) or accounts[0]
+        acct = _pick_account(dev)
         ident = str(acct.get("identifier") or "")
         open_positions = await asyncio.to_thread(bot_pool.open_count, ident)
         if open_positions > 0:
@@ -810,7 +810,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         accounts = dev.get("accounts", [])
         if not accounts:
             return {"running": False, "state": None}
-        acct = _pick_account(dev) or accounts[0]
+        acct = _pick_account(dev)
         ident = str(acct.get("identifier") or "")
         state = await asyncio.to_thread(bot_pool.get_state, ident)
         if state is None:
@@ -836,7 +836,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         accounts = dev.get("accounts", [])
         if not accounts:
             return {"logs": []}
-        acct = _pick_account(dev) or accounts[0]
+        acct = _pick_account(dev)
         ident = str(acct.get("identifier") or "")
         logs = bot_pool.get_logs(ident)
         result = {"logs": logs}
