@@ -520,6 +520,13 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                         "error": "Stop the bot before changing account type or credentials.",
                         "action_required": "stop_bot",
                     })
+                # Already saved with identical credentials/type: no need to re-validate.
+                if not type_changed and not creds_changed:
+                    await ensure_device(did)
+                    await add_account(did, data.api_key, ident, data.password, data.demo,
+                                      client_id=existing.get("client_id"))
+                    dev_now = await get_device(did, force=True) or dev
+                    return {"success": True, "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])], "already_saved": True}
 
         def _validate_creds():
             c = CapitalClient()
@@ -534,6 +541,15 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
 
         ok, hint, err_msg, customer_id = await asyncio.to_thread(_validate_creds)
         if not ok:
+            # If credentials are unchanged on an existing record, keep the saved account
+            # instead of failing the whole save on a transient broker/auth hiccup.
+            if existing and existing.get("api_key") == data.api_key and existing.get("password") == data.password and bool(existing.get("demo", True)) == data.demo:
+                logger.warning("Capital.com revalidation failed for existing %s; keeping saved account: %s", ident, err_msg)
+                await ensure_device(did)
+                await add_account(did, data.api_key, ident, data.password, data.demo,
+                                  client_id=existing.get("client_id") or customer_id)
+                dev_now = await get_device(did, force=True) or dev
+                return {"success": True, "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])], "already_saved": True}
             logger.warning("Capital.com auth failed for %s with demo=%s: %s", ident, data.demo, err_msg)
 
             lockout = await _auth_record_failure(key)
