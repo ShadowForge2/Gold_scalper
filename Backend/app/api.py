@@ -528,6 +528,18 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     dev_now = await get_device(did, force=True) or dev
                     return {"success": True, "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])], "already_saved": True}
 
+        if existing is None:
+            saved = await get_account_by_identifier(ident)
+            if (saved and saved.get("api_key") == data.api_key
+                    and saved.get("password") == data.password
+                    and bool(saved.get("demo", True)) == data.demo):
+                await restore_device_by_capital_id(ident, did, client_id=saved.get("client_id"))
+                await ensure_device(did)
+                await add_account(did, data.api_key, ident, data.password, data.demo,
+                                  client_id=saved.get("client_id"))
+                dev_now = await get_device(did, force=True) or dev
+                return {"success": True, "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])], "already_saved": True}
+
         def _validate_creds():
             c = CapitalClient()
             c._timeout = 10
