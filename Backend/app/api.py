@@ -98,6 +98,28 @@ def sanitize_account(acct: Dict) -> Dict:
     return clean
 
 
+def _pick_account(dev: Optional[Dict], identifier: str = None, prefer_demo: Optional[bool] = None) -> Optional[Dict]:
+    accts = (dev or {}).get("accounts") or []
+    if not accts:
+        return None
+    ident = (identifier or "").strip().lower()
+    if ident:
+        for a in accts:
+            if str(a.get("identifier", "")).strip().lower() == ident:
+                return a
+    if prefer_demo is not None:
+        for a in accts:
+            if bool(a.get("demo", True)) == bool(prefer_demo):
+                return a
+        for a in accts:
+            if a.get("active"):
+                return a
+    for a in accts:
+        if a.get("active"):
+            return a
+    return accts[0]
+
+
 # ── Credential validation guard ──────────────────────────────────────
 # In-memory failed-attempt tracking keyed by "device_id|ip". Protects the
 # /api/device/accounts endpoint from credential stuffing / brute forcing.
@@ -464,8 +486,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not restored:
             return {"ok": True, "restored": False, "account": None}
         acct = next((a for a in restored.get("accounts", []) if str(a.get("identifier", "")).strip().lower() == ident), None)
-        if acct is None and restored.get("accounts"):
-            acct = restored["accounts"][0]
+        if acct is None:
+            acct = _pick_account(restored)
         return {"ok": True, "restored": True, "account": sanitize_account(acct) if acct else None}
 
     @app.post("/api/device/accounts")
@@ -584,9 +606,10 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
     # ── Device Notifications ────────────────────────────────────
     async def _device_ident(did: str) -> Optional[str]:
         dev = await get_device(did)
-        if not dev or not dev.get("accounts"):
+        acct = _pick_account(dev)
+        if not acct:
             return None
-        return dev["accounts"][0]["identifier"]
+        return str(acct.get("identifier") or "")
 
     @app.get("/api/device/notifications")
     async def device_list_notifications(device_id: str = Header(None, alias="X-Device-Id")):
@@ -678,8 +701,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         accounts = dev.get("accounts", [])
         if not accounts:
             return JSONResponse(status_code=400, content={"error": "No accounts saved"})
-        acct = accounts[0]
-        ident = acct["identifier"]
+        acct = _pick_account(dev) or accounts[0]
+        ident = str(acct.get("identifier") or "")
         demo = acct.get("demo", True)
 
         if await asyncio.to_thread(bot_pool.is_running, ident):
@@ -756,7 +779,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         accounts = dev.get("accounts", [])
         if not accounts:
             return {"message": "No accounts to stop"}
-        ident = accounts[0]["identifier"]
+        acct = _pick_account(dev) or accounts[0]
+        ident = str(acct.get("identifier") or "")
         open_positions = await asyncio.to_thread(bot_pool.open_count, ident)
         if open_positions > 0:
             return JSONResponse(status_code=409, content={
@@ -786,7 +810,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         accounts = dev.get("accounts", [])
         if not accounts:
             return {"running": False, "state": None}
-        ident = accounts[0]["identifier"]
+        acct = _pick_account(dev) or accounts[0]
+        ident = str(acct.get("identifier") or "")
         state = await asyncio.to_thread(bot_pool.get_state, ident)
         if state is None:
             return {"running": False, "state": None}
@@ -811,7 +836,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         accounts = dev.get("accounts", [])
         if not accounts:
             return {"logs": []}
-        ident = accounts[0]["identifier"]
+        acct = _pick_account(dev) or accounts[0]
+        ident = str(acct.get("identifier") or "")
         logs = bot_pool.get_logs(ident)
         result = {"logs": logs}
         _poll_store(_poll_rate_key(request, device_id), result)
@@ -826,7 +852,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         dev = await get_device(did)
         if not dev or not dev.get("accounts"):
             return {"connected": False, "connecting": False, "error": "No account configured", "broker": "Capital.com"}
-        ident = dev["accounts"][0]["identifier"]
+        acct = _pick_account(dev)
+        ident = str((acct or {}).get("identifier") or "")
         running = await asyncio.to_thread(bot_pool.is_running, ident)
         if not running:
             return {"connected": False, "connecting": False, "error": None, "broker": "Capital.com"}
@@ -848,7 +875,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
     async def device_bot_config(device_id: str = Header(None, alias="X-Device-Id")):
         did = device_id or "unknown"
         dev = await get_device(did)
-        ident = dev["accounts"][0]["identifier"] if dev and dev.get("accounts") else None
+        acct = _pick_account(dev)
+        ident = str((acct or {}).get("identifier") or "") if dev and dev.get("accounts") else None
         if ident and bot_pool and bot_pool.is_running(ident):
             bot_config = bot_pool.get_bot_config(ident)
             if bot_config:
@@ -869,7 +897,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         dev = await get_device(did)
         if not dev or not dev.get("accounts"):
             return JSONResponse(status_code=400, content={"error": "No accounts"})
-        ident = dev["accounts"][0]["identifier"]
+        acct = _pick_account(dev)
+        ident = str((acct or {}).get("identifier") or "")
         # Normalize env-var style keys to the format update_settings expects
         KEY_MAP = {
             "LOT_MULTIPLIER": "lot_multiplier",
@@ -902,7 +931,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         dev = await get_device(did)
         if not dev or not dev.get("accounts"):
             return {"trades": []}
-        ident = dev["accounts"][0]["identifier"]
+        acct = _pick_account(dev)
+        ident = str((acct or {}).get("identifier") or "")
         state = bot_pool.get_state(ident)
         trades = []
         if state and state.get("bot"):
@@ -1056,7 +1086,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         dev = await get_device(did)
         if not dev or not dev.get("accounts"):
             return {"trades": 0}
-        ident = dev["accounts"][0]["identifier"]
+        acct = _pick_account(dev)
+        ident = str((acct or {}).get("identifier") or "")
         state = bot_pool.get_state(ident)
         if not state or not state.get("bot"):
             return {"trades": 0}
@@ -1140,7 +1171,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         dev = await get_device(did)
         if not dev or not dev.get("accounts"):
             return {"points": []}
-        ident = dev["accounts"][0]["identifier"]
+        acct = _pick_account(dev)
+        ident = str((acct or {}).get("identifier") or "")
         state = bot_pool.get_state(ident) or {}
         bot_data = (state.get("bot") or {}) if isinstance(state, dict) else {}
         account = (state.get("account") or {}) if isinstance(state, dict) else {}
@@ -1328,7 +1360,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         dev = await get_device(did)
         if not dev or not dev.get("accounts"):
             return JSONResponse(status_code=400, content={"error": "No accounts"})
-        ident = dev["accounts"][0]["identifier"]
+        acct = _pick_account(dev)
+        ident = str((acct or {}).get("identifier") or "")
         count = await bot_pool.emergency_close(ident)
         return {"message": f"Closed {count} position(s)", "closed_count": count}
 
@@ -1343,7 +1376,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         dev = await get_device(did)
         if not dev or not dev.get("accounts"):
             return {"error": "No accounts", "trial_active": False, "can_trade": True, "demo": True, "is_new": True}
-        acct = dev["accounts"][0]
+        acct = _pick_account(dev)
         ident = acct["identifier"]
         demo = acct.get("demo", True)
         bal = 0.0
@@ -1373,7 +1406,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         dev = await get_device(did)
         if not dev or not dev.get("accounts"):
             return {"error": "No accounts", "trial_active": False, "can_trade": True, "demo": True, "is_new": True}
-        acct = dev["accounts"][0]
+        acct = _pick_account(dev)
         ident = acct["identifier"]
         demo = acct.get("demo", True)
         bal = 0.0
@@ -1403,7 +1436,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         dev = await get_device(did)
         if not dev or not dev.get("accounts"):
             return JSONResponse(status_code=400, content={"error": "No accounts found"})
-        ident = dev["accounts"][0]["identifier"]
+        acct = _pick_account(dev)
+        ident = str((acct or {}).get("identifier") or "")
         bal = 0.0
         if bot_pool:
             state = bot_pool.get_state(ident)

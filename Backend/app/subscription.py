@@ -122,7 +122,7 @@ async def ensure_device(device_id: str) -> Dict:
     )
     if row:
         account_rows = await db_mod.fetch_all(
-            "SELECT * FROM accounts WHERE device_id = :did", {"did": device_id}
+            "SELECT * FROM accounts WHERE device_id = :did ORDER BY active DESC, rowid DESC", {"did": device_id}
         )
         return dict(row) | {"accounts": [dict(a) for a in account_rows]}
 
