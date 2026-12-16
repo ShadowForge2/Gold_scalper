@@ -475,8 +475,11 @@ class PullPrevH1Scalper:
             self._run_ext = max(self._run_ext, bc)
         else:
             self._run_ext = min(self._run_ext, bc)
+        # Use the bar's adverse extreme for trail detection so a single M5 candle
+        # that blows through the giveback level is banked (not ridden to a loss).
+        adverse = float(row["low"]) if dirn > 0 else float(row["high"])
         wave = (self._run_ext - self._entry) * dirn
-        back = (self._run_ext - bc) * dirn
+        back_wick = (self._run_ext - adverse) * dirn
         # Sudden-pump tip exit: a single M5 candle whose favorable body exceeds
         # pump_atr * ATR is treated as a profit surge - bank it at that close
         # only when the trade is already profitable.
@@ -484,7 +487,7 @@ class PullPrevH1Scalper:
         if self._atr > 0 and body >= self.pump_atr * self._atr and (bc - self._entry) * dirn > 0:
             self._pending = {"type": "exit", "reason": "pump_tip", "price": bc}
             return
-        if wave > 0 and back >= self.trail_r * wave:
+        if wave > 0 and back_wick >= self.trail_r * wave:
             self._pending = {"type": "exit", "reason": "trail", "price": bc}
         elif self._h1dir == -dirn and self._pull_setup_fires(self._h1dir):
             # Closing opportunity: the trend has flipped against the position
@@ -518,23 +521,20 @@ class PullPrevH1Scalper:
     def trail_stop_level(self) -> float:
         """Broker-side trailing stop level for a long (+1) or short (-1) trade.
 
-        Anchors the stop below/above entry by (1 - trail_r) of the current wave
-        extreme, mirroring the in-engine giveback test (back >= trail_r * wave)
-        so that a broker stop at this level fires close to where the engine
-        would have emitted a trail exit. Returns 0.0 when there is nothing
-        meaningful to ratchet to (flat, no wave yet).
+        Mirrors the engine giveback test (back >= trail_r * wave): stop sits at
+        run_ext minus trail_r of the wave, banking (1-trail_r) of the move.
+        Never returns a level worse than entry once a favourable wave exists.
         """
         if self._pos == 0 or self._run_ext == 0.0 or self._entry == 0.0:
             return 0.0
         wave = (self._run_ext - self._entry) * self._pos
         if wave <= 0:
             return 0.0
-        if self._pos > 0:
-            # long: stop stays below the running high, giving back (1-trail_r) of wave
-            return float(self._run_ext - (1.0 - self.trail_r) * wave)
-        else:
-            # short: stop stays above the running low
-            return float(self._run_ext + (1.0 - self.trail_r) * wave)
+        level = float(self._run_ext - (self.trail_r * wave * self._pos))
+        # Never place a profit-trail stop on the losing side of entry.
+        if (level - self._entry) * self._pos < 0:
+            level = float(self._entry)
+        return level
 
     def disaster_stop_level(self, price: float, mult: float) -> float:
         """Wide broker disaster-stop level, ``mult`` x ATR away from ``price``.

@@ -301,13 +301,16 @@ PULL_LIQ_RECLAIM_MAX_AGE = _env_int("PULL_LIQ_RECLAIM_MAX_AGE", 3)
 # driven by the bot's own exit engine, so the broker never closes a trade.
 # (Historically US30/US100 defaulted ON; set PULL_TRAIL_STOP_{SYM}=true to
 # re-enable per symbol.)
+# Enabled by default for active pull pairs so retracement exits bank at the trail
+# level (market-close-only trailing can miss the level on a fast M5 candle).
+# Set PULL_TRAIL_STOP_{SYM}=false to disable per symbol.
 PULL_TRAIL_STOP_ENABLED = {
-    "XAUUSD": _env_bool("PULL_TRAIL_STOP_XAUUSD", False),
-    "US100": _env_bool("PULL_TRAIL_STOP_US100", False),
+    "XAUUSD": _env_bool("PULL_TRAIL_STOP_XAUUSD", True),
+    "US100": _env_bool("PULL_TRAIL_STOP_US100", True),
     "JP225": _env_bool("PULL_TRAIL_STOP_JP225", False),
     "DE40": _env_bool("PULL_TRAIL_STOP_DE40", False),
-    "US500": _env_bool("PULL_TRAIL_STOP_US500", False),
-    "US30": _env_bool("PULL_TRAIL_STOP_US30", False),
+    "US500": _env_bool("PULL_TRAIL_STOP_US500", True),
+    "US30": _env_bool("PULL_TRAIL_STOP_US30", True),
 }
 # Legacy global switch: only when EXPLICITLY set true (PULL_TRAIL_STOP_ENABLED=true)
 # does it force the per-symbol value ON for every enabled pull pair (used by
