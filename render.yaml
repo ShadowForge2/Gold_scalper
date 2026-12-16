@@ -105,6 +105,22 @@ services:
         value: "0.35"
       - key: PULL_MAX_HOLD_US30
         value: "0"
+      - key: PULL_PULL_R_US500
+        value: "0.30"
+      - key: PULL_TRAIL_R_US500
+        value: "0.35"
+      - key: PULL_MAX_HOLD_US500
+        value: "0"
+      - key: PULL_TRAIL_STOP_XAUUSD
+        value: "true"
+      - key: PULL_TRAIL_STOP_US100
+        value: "true"
+      - key: PULL_TRAIL_STOP_US500
+        value: "true"
+      - key: PULL_TRAIL_STOP_US30
+        value: "true"
+      - key: PULL_SLIP_GUARD_ATR
+        value: "0.75"
       - key: PULL_DAILY_TARGET_R_US30
         value: "0.0"
       - key: PULL_DAILY_MAX_LOSS_R_US30

@@ -296,14 +296,11 @@ PULL_LIQ_RECLAIM_MAX_AGE = _env_int("PULL_LIQ_RECLAIM_MAX_AGE", 3)
 # trail exits were filled far past the intended price -> the entire -4.82 bleed).
 # Falls back to a market close if the broker rejects the level; pump-atr tip
 # exits are untouched.
-# PER-SYMBOL broker-side trailing stop (stopLevel ratcheted via modify_position).
-# Owner decision: broker stop DISABLED for every pair — exits are market closes
-# driven by the bot's own exit engine, so the broker never closes a trade.
-# (Historically US30/US100 defaulted ON; set PULL_TRAIL_STOP_{SYM}=true to
-# re-enable per symbol.)
-# Enabled by default for active pull pairs so retracement exits bank at the trail
-# level (market-close-only trailing can miss the level on a fast M5 candle).
-# Set PULL_TRAIL_STOP_{SYM}=false to disable per symbol.
+# PER-SYMBOL broker-side profit-floor stop (stopLevel ratcheted via modify_position).
+# Enabled by default for active pull pairs so a profitable trade is protected
+# before it can revert to a loss; the bot also closes on a verified price touch
+# when the broker ignores/rejects the stop. Set PULL_TRAIL_STOP_{SYM}=false to
+# disable per symbol.
 PULL_TRAIL_STOP_ENABLED = {
     "XAUUSD": _env_bool("PULL_TRAIL_STOP_XAUUSD", True),
     "US100": _env_bool("PULL_TRAIL_STOP_US100", True),

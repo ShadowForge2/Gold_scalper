@@ -65,6 +65,7 @@ class Bot:
         self._symbol_pull_entry: Dict[str, bool] = {}   # current trade is a pull entry
         self._symbol_pull_cache_ts: Dict[str, float] = {}  # M1 history fetch time
         self._symbol_pull_last_stop: Dict[str, float] = {}  # last stopLevel ratcheted per symbol (broker stop sync)
+        self._symbol_pull_profit_stop: Dict[str, float] = {}  # active profit-floor stop per symbol
         self._symbol_pull_disaster_stop: Dict[str, float] = {}  # last disaster stopLevel armed per symbol
         self._symbol_pull_disaster_bar: Dict[str, object] = {}  # completed M5 ts last disaster-stop re-arm was evaluated for
         self._symbol_pull_last_pos: Dict[str, Dict] = {}  # last known pull position per symbol (for broker-stop close recording)
@@ -1052,84 +1053,113 @@ class Bot:
         return None
 
     def _sync_pull_trail_stop(self, sym: str, pos: Dict) -> None:
-        """Ratchet a Capital.com stopLevel to the engine's trail stop on each
-        completed M5 bar so the broker closes near the intended trail price
-        instead of slipping on a fast market DELETE. No-op unless the broker
-        trailing-stop feature is enabled for this symbol and the engine has a
-        meaningful level. Falls back to the market-close path if the broker
-        rejects the level."""
+        """Arm and ratchet the broker stop at the engine's live profit floor."""
         enabled = getattr(cfg, "PULL_TRAIL_STOP_ENABLED", {})
         per_sym = enabled.get(sym, False) if isinstance(enabled, dict) else bool(enabled)
         if not per_sym:
-            # Legacy global switch (PULL_TRAIL_STOP_ENABLED=true) is an explicit
-            # master-enable: when set, force the broker stop on for every pull
-            # pair regardless of the per-symbol dict.
             per_sym = bool(getattr(cfg, "PULL_TRAIL_STOP_DEFAULT", False))
         if not per_sym:
             return
         eng = self._symbol_pull_engine.get(sym)
         if eng is None or not eng.in_position:
             return
+        current_px = float(pos.get("price_current", pos.get("price_open", 0)) or 0)
+        if current_px > 0:
+            eng.observe_live_price(current_px)
         level = eng.trail_stop_level()
         if level <= 0:
+            self._symbol_pull_profit_stop.pop(sym, None)
             return
-        # Don't fight the engine's own exit: if a pending action is set (e.g.
-        # pump tip), let the normal close path handle it — skip ratcheting.
         pending = eng.pending_action()
         if pending is not None and pending.get("type") == "exit":
             return
-        # Safety floor: never place a stop closer to market than SLIP_GUARD_ATR
-        # multiples of ATR (Capcom rejects stops too close to market).
+        self._symbol_pull_disaster_stop.pop(sym, None)
+        is_long = str(pos.get("type", "BUY")).upper() == "BUY"
+        entry = float(pos.get("price_open", getattr(eng, "_entry", 0)) or getattr(eng, "_entry", 0) or 0)
+        cost = float(getattr(eng, "round_trip_price", 0) or 0)
+        breakeven = entry + cost if is_long else entry - cost
         guard = getattr(cfg, "PULL_SLIP_GUARD_ATR", 0.75)
         atr = eng.atr
-        if atr > 0 and guard > 0:
-            ref = pos.get("price_current", pos.get("price_open", 0)) or 0
-            is_long = str(pos.get("type", "BUY")).upper() == "BUY"
+        if atr > 0 and guard > 0 and current_px > 0:
             if is_long:
-                level = max(level, ref - guard * atr)
+                max_level = current_px - guard * atr
+                if level > max_level:
+                    if max_level < breakeven - 1e-9:
+                        self._symbol_pull_profit_stop[sym] = level
+                        return
+                    level = float(max_level)
             else:
-                level = min(level, ref + guard * atr)
+                min_level = current_px + guard * atr
+                if level < min_level:
+                    if min_level > breakeven + 1e-9:
+                        self._symbol_pull_profit_stop[sym] = level
+                        return
+                    level = float(min_level)
+        if (level - breakeven) * (1 if is_long else -1) < 0:
+            return
         last = self._symbol_pull_last_stop.get(sym, 0.0)
-        # Only ratchet when the level actually improved (long: higher; short: lower).
-        is_long = str(pos.get("type", "BUY")).upper() == "BUY"
         better = (level > last + 1e-9) if is_long else (last == 0.0 or level < last - 1e-9)
         if not better:
+            if self._symbol_pull_profit_stop.get(sym, 0.0) > 0:
+                return
+            self._symbol_pull_profit_stop[sym] = level
             return
         ticket = pos.get("ticket")
         if not ticket:
             return
-        # modify_position reads the level as the actual stop price. Only send
-        # the level if the position does not already carry a tighter one.
         curb = pos.get("sl", 0) or 0
         if curb and ((is_long and curb >= level - 1e-9) or (not is_long and curb <= level + 1e-9)):
             self._symbol_pull_last_stop[sym] = level
+            self._symbol_pull_profit_stop[sym] = level
             return
         try:
             ok = self.client.modify_position(ticket, stop_loss=level)
         except Exception as e:
-            self.logger.warning(f"[{sym}] pull trail stop modify failed: {e}")
+            self.logger.warning(f"[{sym}] pull profit stop modify failed: {e}")
+            self._symbol_pull_profit_stop[sym] = level
             return
         if ok:
-            # Verify the broker actually applied the stopLoss. Capital.com's
-            # DEMO API is known to silently ignore stopLevel/profitLevel on some
-            # paths (returns 200 without arming), so trust nothing — read it back
-            # and warn loudly if the position does not carry the stop. This is
-            # the only way to be sure the ratchet really protects the trade.
             applied = self._verify_pull_stop(sym, ticket, level)
             self._symbol_pull_last_stop[sym] = level
+            self._symbol_pull_profit_stop[sym] = level
             if applied:
                 self.logger.signal(
-                    f"[{sym}] Pull trail stop ratcheted & VERIFIED -> {level:.2f} "
+                    f"[{sym}] Pull profit stop ratcheted & VERIFIED -> {level:.2f} "
                     f"(hold={getattr(eng, '_hold', '?')} atr={atr:.4f})"
                 )
             else:
                 self.logger.warning(
-                    f"[{sym}] Pull trail stop VERIFY FAILED — broker returned OK but "
+                    f"[{sym}] Pull profit stop VERIFY FAILED — broker returned OK but "
                     f"position does NOT carry SL ~{level:.2f} (demo may ignore stopLevel). "
-                    f"Trading unprotected; falls back to market close on exit."
+                    f"Bot-managed price-touch close remains active."
                 )
         else:
-            self.logger.warning(f"[{sym}] Pull trail stop modify rejected ({level:.2f}) — fallback to market close")
+            self.logger.warning(f"[{sym}] Pull profit stop modify rejected ({level:.2f}) — bot-managed close active")
+            self._symbol_pull_profit_stop[sym] = level
+
+    def _profit_floor_exit(self, sym: str, pos: Dict, eng) -> Optional[Dict]:
+
+        current_px = float(pos.get("price_current", pos.get("price_open", 0)) or 0)
+        if current_px <= 0:
+            return None
+        eng.observe_live_price(current_px)
+        level = eng.trail_stop_level()
+        if level <= 0:
+            return None
+        is_long = str(pos.get("type", "BUY")).upper() == "BUY"
+        entry = float(pos.get("price_open", getattr(eng, "_entry", 0)) or getattr(eng, "_entry", 0) or 0)
+        cost = float(getattr(eng, "round_trip_price", 0) or 0)
+        breakeven = entry + cost if is_long else entry - cost
+        if (level - breakeven) * (1 if is_long else -1) < 0:
+            return None
+        hit = current_px <= level + 1e-9 if is_long else current_px >= level - 1e-9
+        if not hit:
+            return None
+        self.logger.warning(
+            f"[{sym}] Profit floor hit at {level:.2f} (px={current_px:.2f}) — closing on price touch"
+        )
+        eng.arm_exit("trail", level)
+        return eng.pending_action()
 
     def _verify_pull_stop(self, sym: str, ticket, level: float) -> bool:
         """Read back the position after a ratchet and confirm the broker set the
@@ -1207,6 +1237,8 @@ class Bot:
         bar it is left untouched so the spike is actually capped.
         """
         if not self._disaster_stop_enabled(sym):
+            return
+        if self._symbol_pull_profit_stop.get(sym, 0.0) > 0:
             return
         eng = self._symbol_pull_engine.get(sym)
         if eng is None or not eng.in_position:
@@ -1340,6 +1372,7 @@ class Bot:
         eng.force_flat(exit_price=exit_px)
 
         self._symbol_pull_last_stop[sym] = 0.0
+        self._symbol_pull_profit_stop[sym] = 0.0
         self._symbol_pull_disaster_stop[sym] = 0.0
         self._symbol_pull_disaster_bar.pop(sym, None)
         self._symbol_pull_last_pos[sym] = {}
@@ -1394,10 +1427,13 @@ class Bot:
         Returns 0.0 if nothing usable (caller then keeps the engine's estimate)."""
         if not pos:
             return 0.0
-        sl = pos.get("sl", 0) or 0
-        if sl:
-            return float(sl)
-        return float(pos.get("price_current", pos.get("current_price", 0)) or 0)
+        current = float(pos.get("price_current", pos.get("current_price", 0)) or 0)
+        sl = float(pos.get("sl", 0) or 0)
+        entry = float(pos.get("price_open", 0) or 0)
+        is_long = str(pos.get("type", "BUY")).upper() == "BUY"
+        if sl and entry and ((sl - entry) * (1 if is_long else -1)) > 0:
+            return sl
+        return current
 
     def _close_pull_position(self, sym: str, pos: Dict) -> List[Dict]:
         """Close a pull position immediately on the engine's exit trigger tick.
@@ -1645,6 +1681,7 @@ class Bot:
             self._symbol_pull_entry[sym] = False
             self._symbol_engine_failures[sym] = 0
             self._symbol_pull_last_stop[sym] = 0.0
+            self._symbol_pull_profit_stop[sym] = 0.0
             self._symbol_pull_disaster_stop[sym] = 0.0
             self._symbol_pull_disaster_bar.pop(sym, None)
             self._symbol_pull_last_pos[sym] = {}
@@ -1740,6 +1777,11 @@ class Bot:
                             self._symbol_pull_entry[sym] = False
                             return
                 if action is None or action.get("type") != "exit":
+                    self._sync_pull_trail_stop(sym, pos)
+                floor_action = self._profit_floor_exit(sym, pos, eng)
+                if floor_action is not None and (action is None or action.get("reason") != "pump_tip"):
+                    action = floor_action
+                if action is None or action.get("type") != "exit":
                     # Wall-clock max_hold watchdog: the engine's exit circuit
                     # increments _hold only while completed M5 bars flow through
                     # feed(). If a pending action (or a stalled data feed) blocks
@@ -1769,6 +1811,7 @@ class Bot:
                                 self._symbol_event_start_ts[sym] = None
                                 self._symbol_pull_entry[sym] = False
                                 self._symbol_pull_last_stop[sym] = 0.0
+                                self._symbol_pull_profit_stop[sym] = 0.0
                                 self._symbol_pull_disaster_stop[sym] = 0.0
                                 self._symbol_pull_disaster_bar.pop(sym, None)
                                 self._symbol_pull_last_pos[sym] = {}
@@ -1811,6 +1854,7 @@ class Bot:
                     self._symbol_event_start_ts[sym] = None
                     self._symbol_pull_entry[sym] = False
                     self._symbol_pull_last_stop[sym] = 0.0
+                    self._symbol_pull_profit_stop[sym] = 0.0
                     self._symbol_pull_disaster_stop[sym] = 0.0
                     self._symbol_pull_disaster_bar.pop(sym, None)
                     self._symbol_pull_last_pos[sym] = {}

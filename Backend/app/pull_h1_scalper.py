@@ -522,22 +522,39 @@ class PullPrevH1Scalper:
         if self._pending is not None and self._pending.get("type") == "enter":
             self._pending = None
 
-    def trail_stop_level(self) -> float:
-        """Broker-side trailing stop level for a long (+1) or short (-1) trade.
+    def observe_live_price(self, price: float) -> None:
+        if self._pos == 0:
+            return
+        px = float(price or 0)
+        if px <= 0:
+            return
+        if self._pos > 0:
+            if px > self._run_ext:
+                self._run_ext = px
+        elif self._run_ext == 0 or px < self._run_ext:
+            self._run_ext = px
 
-        Mirrors the engine giveback test (back >= trail_r * wave): stop sits at
-        run_ext minus trail_r of the wave, banking (1-trail_r) of the move.
-        Never returns a level worse than entry once a favourable wave exists.
+    def arm_exit(self, reason: str, price: float) -> None:
+        if self._pos == 0:
+            return
+        self._pending = {"type": "exit", "reason": reason, "price": float(price)}
+
+    def trail_stop_level(self) -> float:
+        """Broker-side profit-floor level for a long (+1) or short (-1) trade.
+
+        Stop sits at the tracked peak minus trail_r of the wave, banking
+        (1-trail_r) of the move. It is armed only after the peak covers the
+        round-trip cost, and never sits below net breakeven.
         """
         if self._pos == 0 or self._run_ext == 0.0 or self._entry == 0.0:
             return 0.0
         wave = (self._run_ext - self._entry) * self._pos
-        if wave <= 0:
+        if wave <= self.round_trip_price:
             return 0.0
         level = float(self._run_ext - (self.trail_r * wave * self._pos))
-        # Never place a profit-trail stop on the losing side of entry.
-        if (level - self._entry) * self._pos < 0:
-            level = float(self._entry)
+        breakeven = float(self._entry + (self.round_trip_price * self._pos))
+        if (level - breakeven) * self._pos < 0:
+            level = breakeven
         return level
 
     def disaster_stop_level(self, price: float, mult: float) -> float:
