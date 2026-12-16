@@ -470,14 +470,18 @@ class PullPrevH1Scalper:
     def _evaluate_exit(self, ts: pd.Timestamp, row: pd.DataFrame):
         dirn = self._pos
         bc = float(row["close"])
+        bar_high = float(row["high"])
+        bar_low = float(row["low"])
         self._hold += 1
+        # Track the true favourable extreme (wick), not just close, so a profit
+        # that happened intra-bar is remembered and can be banked.
         if dirn > 0:
-            self._run_ext = max(self._run_ext, bc)
+            self._run_ext = max(self._run_ext, bar_high)
         else:
-            self._run_ext = min(self._run_ext, bc)
+            self._run_ext = min(self._run_ext, bar_low)
         # Use the bar's adverse extreme for trail detection so a single M5 candle
         # that blows through the giveback level is banked (not ridden to a loss).
-        adverse = float(row["low"]) if dirn > 0 else float(row["high"])
+        adverse = bar_low if dirn > 0 else bar_high
         wave = (self._run_ext - self._entry) * dirn
         back_wick = (self._run_ext - adverse) * dirn
         # Sudden-pump tip exit: a single M5 candle whose favorable body exceeds
