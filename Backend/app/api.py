@@ -515,19 +515,22 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         ident = str(payload.get("identifier") or payload.get("email") or "").strip().lower()
         if not ident:
             return JSONResponse(status_code=400, content={"error": "identifier required"})
-        dev = await ensure_device(did)
-        existing = next((a for a in dev.get("accounts", []) if str(a.get("identifier", "")).strip().lower() == ident), None)
-        if existing:
-            start_state = await _auto_start_saved_account(existing)
-            return {"ok": True, "restored": False, "account": sanitize_account(existing), **start_state}
-        restored = await restore_device_by_capital_id(ident, did, client_id=None)
-        if not restored:
+
+        existing = await get_account_by_identifier(ident)
+        if not existing:
             return {"ok": True, "restored": False, "account": None, "auto_started": False, "already_running": False}
-        acct = next((a for a in restored.get("accounts", []) if str(a.get("identifier", "")).strip().lower() == ident), None)
+
+        restored = await restore_device_by_capital_id(ident, did, client_id=existing.get("client_id"))
+        acct = None
+        if restored:
+            acct = next((a for a in restored.get("accounts", []) if str(a.get("identifier", "")).strip().lower() == ident), None)
         if acct is None:
-            acct = _pick_account(restored)
+            acct = await get_account_by_identifier(ident)
+        if acct is None:
+            return {"ok": True, "restored": False, "account": None, "auto_started": False, "already_running": False}
+
         start_state = await _auto_start_saved_account(acct)
-        return {"ok": True, "restored": True, "account": sanitize_account(acct) if acct else None, **start_state}
+        return {"ok": True, "restored": True, "account": sanitize_account(acct), **start_state}
 
     @app.post("/api/device/accounts")
     async def device_add_account(data: AddAccountRequest, request: Request, device_id: str = Header(None, alias="X-Device-Id")):

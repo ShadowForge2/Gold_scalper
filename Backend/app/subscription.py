@@ -157,18 +157,28 @@ async def add_account(device_id: str, api_key: str, identifier: str, password: s
     _device_cache.pop(device_id, None)
     ident = (identifier or "").strip().lower()
     cid = (client_id or "").strip() or None
+    if not ident:
+        return False
     await ensure_device(device_id)
-    # Reuse the QFX account id across every login belonging to the same
-    # Capital.com customer so the account "merges" instead of multiplying.
-    existing = await db_mod.fetch_one(
-        """SELECT device_id, account_id FROM accounts
-           WHERE identifier = :id
-              OR (:cid IS NOT NULL AND client_id = :cid)
-           ORDER BY CASE WHEN identifier = :id THEN 0 ELSE 1 END
+
+    same_row = await db_mod.fetch_one(
+        "SELECT * FROM accounts WHERE device_id = :did AND identifier = :id LIMIT 1",
+        {"did": device_id, "id": ident},
+    )
+    source = same_row or await db_mod.fetch_one(
+        """SELECT * FROM accounts
+           WHERE identifier = :id OR (:cid IS NOT NULL AND client_id = :cid)
+           ORDER BY CASE WHEN identifier = :id THEN 0 ELSE 1 END, active DESC
            LIMIT 1""",
         {"id": ident, "cid": cid},
     )
-    account_id = (existing.get("account_id") if existing else None) or None
+
+    account_id = (source.get("account_id") if source else None) or None
+    cid = cid or ((source.get("client_id") if source else None) or None)
+    active = int((source.get("active", 0) if source else 0) or 0)
+    if same_row is not None:
+        active = int(same_row.get("active", 0) or 0)
+
     if not account_id:
         for _ in range(20):
             candidate = generate_account_id()
@@ -176,33 +186,30 @@ async def add_account(device_id: str, api_key: str, identifier: str, password: s
             if not exists:
                 account_id = candidate
                 break
-    if existing:
-        old_did = existing["device_id"]
-        _device_cache.pop(old_did, None)
-        await db_mod.execute(
-            """UPDATE accounts
-               SET device_id = :did, api_key = :ak, password = :pw, demo = :dm,
-                   account_id = COALESCE(account_id, :aid),
-                   client_id = COALESCE(:cid, client_id)
-               WHERE identifier = :id""",
-            {"did": device_id, "ak": api_key, "pw": password, "dm": int(demo),
-             "aid": account_id, "cid": cid, "id": ident},
-        )
-    else:
-        await db_mod.execute(
-            """INSERT INTO accounts (device_id, api_key, identifier, password, demo, account_id, client_id)
-               VALUES (:did, :ak, :id, :pw, :dm, :aid, :cid)""",
-            {"did": device_id, "ak": api_key, "id": ident, "pw": password,
-             "dm": int(demo), "aid": account_id, "cid": cid},
-        )
-    # Any other rows for this same customer (different email / device) also
-    # pick up the canonical client id so billing/notifications unify.
+        if not account_id:
+            account_id = generate_account_id()
+
+    await db_mod.execute(
+        """INSERT INTO accounts (device_id, api_key, identifier, password, demo, active, account_id, client_id)
+           VALUES (:did, :ak, :id, :pw, :dm, :act, :aid, :cid)
+           ON CONFLICT (device_id, identifier)
+           DO UPDATE SET api_key = EXCLUDED.api_key,
+                         password = EXCLUDED.password,
+                         demo = EXCLUDED.demo,
+                         active = CASE WHEN accounts.active = 1 THEN 1 ELSE EXCLUDED.active END,
+                         account_id = COALESCE(accounts.account_id, EXCLUDED.account_id),
+                         client_id = COALESCE(EXCLUDED.client_id, accounts.client_id)""",
+        {"did": device_id, "ak": api_key, "id": ident, "pw": password,
+         "dm": int(demo), "act": active, "aid": account_id, "cid": cid},
+    )
+
     if cid:
         try:
             await db_mod.execute(
-                """UPDATE accounts SET client_id = :cid
-                   WHERE account_id = :aid AND (client_id IS NULL OR client_id = '')""",
-                {"cid": cid, "aid": account_id},
+                """UPDATE accounts SET client_id = :cid,
+                          account_id = COALESCE(account_id, :aid)
+                   WHERE identifier = :id OR client_id = :cid""",
+                {"cid": cid, "aid": account_id, "id": ident},
             )
         except Exception:
             pass
@@ -210,6 +217,7 @@ async def add_account(device_id: str, api_key: str, identifier: str, password: s
     if cid:
         identity.invalidate(cid)
     await ensure_account_id(ident, device_id=device_id, client_id=cid)
+    _device_cache.pop(device_id, None)
     return True
 
 
@@ -257,12 +265,17 @@ async def restore_device_by_capital_id(identifier: str, new_device_id: str,
     _device_cache.pop(new_device_id, None)
     cid = (client_id or "").strip() or None
     ident = (identifier or "").strip().lower()
+    if not ident:
+        return None
+
     source = await db_mod.fetch_one(
         """SELECT device_id, api_key, identifier, password, demo, active, account_id, client_id
            FROM accounts
-           WHERE (identifier = :id OR (:cid IS NOT NULL AND client_id = :cid))
-             AND device_id != :ndid
-           ORDER BY active DESC
+           WHERE identifier = :id OR (:cid IS NOT NULL AND client_id = :cid)
+           ORDER BY CASE WHEN identifier = :id THEN 0 ELSE 1 END,
+                    CASE WHEN device_id = :ndid THEN 0 ELSE 1 END,
+                    active DESC,
+                    rowid DESC
            LIMIT 1""",
         {"id": ident, "cid": cid, "ndid": new_device_id},
     )
@@ -270,34 +283,59 @@ async def restore_device_by_capital_id(identifier: str, new_device_id: str,
         return None
 
     await ensure_device(new_device_id)
-    existing = await db_mod.fetch_one(
-        "SELECT 1 FROM accounts WHERE device_id = :ndid AND identifier = :id",
+    current = await db_mod.fetch_one(
+        "SELECT * FROM accounts WHERE device_id = :ndid AND identifier = :id LIMIT 1",
         {"ndid": new_device_id, "id": ident},
     )
-    if existing is not None:
-        return await get_device(new_device_id, force=True)
 
-    account_id = None
-    for _ in range(20):
-        candidate = generate_account_id()
-        exists = await db_mod.fetch_one(
-            "SELECT 1 FROM accounts WHERE account_id = :aid LIMIT 1", {"aid": candidate}
-        )
-        if not exists:
-            account_id = candidate
-            break
-    if account_id is None:
-        account_id = generate_account_id()
+    account_id = (source.get("account_id") or (current or {}).get("account_id"))
+    if not account_id:
+        for _ in range(20):
+            candidate = generate_account_id()
+            exists = await db_mod.fetch_one(
+                "SELECT 1 FROM accounts WHERE account_id = :aid LIMIT 1", {"aid": candidate}
+            )
+            if not exists:
+                account_id = candidate
+                break
+        if not account_id:
+            account_id = generate_account_id()
+
+    cid = cid or source.get("client_id") or ((current or {}).get("client_id"))
+    active = int(source.get("active", 0) or 0)
+    if current is not None:
+        active = int(current.get("active", 0) or 0) or active
 
     await db_mod.execute(
         """INSERT INTO accounts (device_id, api_key, identifier, password, demo, active, account_id, client_id)
-           VALUES (:ndid, :ak, :id, :pw, :dm, :act, :aid, :cid)""",
+           VALUES (:ndid, :ak, :id, :pw, :dm, :act, :aid, :cid)
+           ON CONFLICT (device_id, identifier)
+           DO UPDATE SET api_key = EXCLUDED.api_key,
+                         password = EXCLUDED.password,
+                         demo = EXCLUDED.demo,
+                         active = CASE WHEN accounts.active = 1 THEN 1 ELSE EXCLUDED.active END,
+                         account_id = COALESCE(accounts.account_id, EXCLUDED.account_id),
+                         client_id = COALESCE(EXCLUDED.client_id, accounts.client_id)""",
         {"ndid": new_device_id, "ak": source["api_key"], "id": ident,
          "pw": source["password"], "dm": int(source.get("demo", True)),
-         "act": int(source.get("active", 0)), "aid": account_id,
-         "cid": source.get("client_id") or cid},
+         "act": active, "aid": account_id, "cid": cid},
     )
+
+    if cid:
+        try:
+            await db_mod.execute(
+                """UPDATE accounts SET client_id = :cid,
+                          account_id = COALESCE(account_id, :aid)
+                   WHERE identifier = :id OR client_id = :cid""",
+                {"cid": cid, "aid": account_id, "id": ident},
+            )
+        except Exception:
+            pass
+
     identity.invalidate(ident)
+    if cid:
+        identity.invalidate(cid)
+    _device_cache.pop(new_device_id, None)
     return await get_device(new_device_id, force=True)
 
 
