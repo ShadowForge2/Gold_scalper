@@ -221,20 +221,61 @@ async def add_account(device_id: str, api_key: str, identifier: str, password: s
     return True
 
 
-async def remove_account(device_id: str, identifier: str) -> bool:
+async def detach_account(device_id: str, identifier: str) -> bool:
+    """Detach account from a device without deleting credentials or stopping bot.
+
+    This is used for logout/disconnect on one device while keeping the account
+    restorable by email and keeping active/running state intact.
+    """
     _device_cache.pop(device_id, None)
-    result = await db_mod.execute(
-        "DELETE FROM accounts WHERE device_id = :did AND identifier = :id",
-        {"did": device_id, "id": identifier},
+    ident = (identifier or "").strip().lower()
+    row = await db_mod.fetch_one(
+        "SELECT * FROM accounts WHERE device_id = :did AND identifier = :id LIMIT 1",
+        {"did": device_id, "id": ident},
     )
-    # asyncpg returns status string "DELETE N", aiosqlite returns int or None
-    if isinstance(result, int):
-        return result > 0
-    # asyncpg: parse "DELETE N"
-    if isinstance(result, str) and result.startswith("DELETE"):
-        parts = result.split()
-        return len(parts) == 2 and parts[1].isdigit() and int(parts[1]) > 0
-    return bool(result)
+    if row is None:
+        return False
+
+    detached_device = f"detached:{ident}"
+    # Keep a single detached credentials row per identifier for future restore.
+    existing_detached = await db_mod.fetch_one(
+        "SELECT 1 FROM accounts WHERE device_id = :did AND identifier = :id LIMIT 1",
+        {"did": detached_device, "id": ident},
+    )
+    if existing_detached is None:
+        await db_mod.execute(
+            """INSERT INTO accounts (device_id, api_key, identifier, password, demo, active, account_id, client_id)
+               VALUES (:ndid, :ak, :id, :pw, :dm, :act, :aid, :cid)""",
+            {"ndid": detached_device, "ak": row.get("api_key"), "id": ident,
+             "pw": row.get("password"), "dm": int(row.get("demo", True)),
+             "act": int(row.get("active", 0) or 0), "aid": row.get("account_id"),
+             "cid": row.get("client_id")},
+        )
+    else:
+        await db_mod.execute(
+            """UPDATE accounts
+               SET api_key = :ak, password = :pw, demo = :dm,
+                   active = CASE WHEN active = 1 THEN 1 ELSE :act END,
+                   account_id = COALESCE(account_id, :aid),
+                   client_id = COALESCE(:cid, client_id)
+               WHERE device_id = :ndid AND identifier = :id""",
+            {"ndid": detached_device, "ak": row.get("api_key"), "id": ident,
+             "pw": row.get("password"), "dm": int(row.get("demo", True)),
+             "act": int(row.get("active", 0) or 0), "aid": row.get("account_id"),
+             "cid": row.get("client_id")},
+        )
+
+    await db_mod.execute(
+        "DELETE FROM accounts WHERE device_id = :did AND identifier = :id",
+        {"did": device_id, "id": ident},
+    )
+    identity.invalidate(ident)
+    return True
+
+
+async def remove_account(device_id: str, identifier: str) -> bool:
+    # Backward-compatible name; now detaches instead of deleting credentials.
+    return await detach_account(device_id, identifier)
 
 
 async def set_account_active(identifier: str, active: bool):
