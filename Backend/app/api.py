@@ -569,8 +569,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                                       client_id=existing.get("client_id"))
                     dev_now = await get_device(did, force=True) or dev
                     acct_now = next((a for a in (dev_now.get("accounts") or []) if str(a.get("identifier", "")).strip().lower() == ident), None)
-                    start_state = await _auto_start_saved_account(acct_now)
-                    return {"success": True, "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])], "already_saved": True, **start_state}
+                    _fire_async(_auto_start_saved_account(acct_now))
+                    return {"success": True, "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])], "already_saved": True}
 
         if existing is None:
             saved = await get_account_by_identifier(ident)
@@ -583,8 +583,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                                   client_id=saved.get("client_id"))
                 dev_now = await get_device(did, force=True) or dev
                 acct_now = next((a for a in (dev_now.get("accounts") or []) if str(a.get("identifier", "")).strip().lower() == ident), None)
-                start_state = await _auto_start_saved_account(acct_now)
-                return {"success": True, "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])], "already_saved": True, **start_state}
+                _fire_async(_auto_start_saved_account(acct_now))
+                return {"success": True, "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])], "already_saved": True}
 
         def _validate_creds():
             c = CapitalClient()
@@ -631,30 +631,34 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             if prev_type != new_type:
                 bot_pool.add_log(ident, f"Account switched from {prev_type} to {new_type}.", "INFO")
         dev = await get_device(did)
-        # auto-start if previously active
+        # auto-start if previously active (non-blocking so save responds fast)
         for acct in dev.get("accounts", []):
             if acct["identifier"].strip().lower() == ident and acct.get("active") and bot_pool and not bot_pool.is_running(ident):
-                bot_pool.add_log(ident, "Account was previously active — auto-starting...", "INFO")
-                await asyncio.to_thread(
-                    bot_pool.start,
-                    identifier=ident, api_key=data.api_key,
-                    password=data.password, demo=data.demo,
-                    skip_validation=True,
-                )
-                await set_account_active(ident, True)
-                if not data.demo:
-                    bal = 0.0
-                    def _auto_balance():
-                        tc = CapitalClient()
-                        tc._timeout = 10
-                        if tc.initialize(api_key=data.api_key, identifier=ident, password=data.password, demo=False):
-                            bi = tc.get_account_info()
-                            tc.shutdown()
-                            return bi.get("balance", 0.0) if bi else 0.0
-                        tc.shutdown()
-                        return 0.0
-                    bal = await asyncio.to_thread(_auto_balance)
-                    await start_trial(ident, bal)
+                async def _auto_start_prev(a=acct):
+                    try:
+                        bot_pool.add_log(ident, "Account was previously active - auto-starting...", "INFO")
+                        await asyncio.to_thread(
+                            bot_pool.start,
+                            identifier=ident, api_key=a.get("api_key", data.api_key),
+                            password=a.get("password", data.password), demo=bool(a.get("demo", data.demo)),
+                            skip_validation=True,
+                        )
+                        await set_account_active(ident, True)
+                        if not bool(a.get("demo", data.demo)):
+                            def _auto_balance():
+                                tc = CapitalClient()
+                                tc._timeout = 10
+                                if tc.initialize(api_key=data.api_key, identifier=ident, password=data.password, demo=False):
+                                    bi = tc.get_account_info()
+                                    tc.shutdown()
+                                    return bi.get("balance", 0.0) if bi else 0.0
+                                tc.shutdown()
+                                return 0.0
+                            bal = await asyncio.to_thread(_auto_balance)
+                            await start_trial(ident, bal)
+                    except Exception as e:
+                        logger.warning("Auto-start previous account failed for %s: %s", ident, e)
+                _fire_async(_auto_start_prev())
                 break
         return {"success": True, "accounts": [sanitize_account(a) for a in (dev.get("accounts") or [])]}
 
