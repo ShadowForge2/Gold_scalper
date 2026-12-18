@@ -663,13 +663,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not _db_ok():
             return _no_db()
         did = device_id or "unknown"
-        if bot_pool:
-            try:
-                if await asyncio.to_thread(bot_pool.is_running, identifier):
-                    await asyncio.to_thread(bot_pool.stop, identifier, True)
-                    bot_pool.add_log(identifier, "Account disconnected — bot stopped.", "WARNING")
-            except Exception as e:
-                logger.warning("Failed to stop bot while disconnecting %s: %s", identifier, e)
+        # Logout/disconnect on this device only. Keep bot running and keep
+        # credentials restorable so the same email can sign in again.
         ok = await remove_account(did, identifier)
         if not ok:
             return JSONResponse(status_code=404, content={"error": "Account not found"})
