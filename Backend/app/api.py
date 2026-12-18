@@ -557,11 +557,6 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             if existing:
                 type_changed = bool(existing.get("demo", True)) != data.demo
                 creds_changed = existing.get("api_key") != data.api_key or existing.get("password") != data.password
-                if bot_pool and (type_changed or creds_changed) and bot_pool.is_running(ident):
-                    return JSONResponse(status_code=409, content={
-                        "error": "Stop the bot before changing account type or credentials.",
-                        "action_required": "stop_bot",
-                    })
                 # Already saved with identical credentials/type: no need to re-validate.
                 if not type_changed and not creds_changed:
                     await ensure_device(did)
