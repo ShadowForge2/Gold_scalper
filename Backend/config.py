@@ -384,7 +384,7 @@ PULL_SYMBOL_DEFAULTS = {
 # position is never force-closed by these — only new entries are blocked.
 # PATTERN gate ("bigalign"): require a large H1 body aligned with the entry.
 # Owner re-enabled this as an entry-quality gate (pairs with liquidity context).
-PULL_BIG_ALIGN_ENABLED = _env_bool("PULL_BIG_ALIGN_ENABLED", True)
+PULL_BIG_ALIGN_ENABLED = _env_bool("PULL_BIG_ALIGN_ENABLED", False)
 # Pattern-recognition gate for the PullPrevH1 engine ("bigalign"): only take a
 # pull entry when the last completed H1 candle body is large AND aligned with
 # the entry. Backtest-validated (2022-2025, honest fills) to raise WR ~50->62%

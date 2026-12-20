@@ -150,7 +150,7 @@ services:
       - key: PULL_DISASTER_REEVAL_ATR
         value: "1.0"
       - key: PULL_BIG_ALIGN_ENABLED
-        value: "true"
+        value: "false"
       - key: PULL_BIG_ALIGN_XAUUSD_MULT
         value: "1.0"
       - key: PULL_BIG_ALIGN_US100_MULT
