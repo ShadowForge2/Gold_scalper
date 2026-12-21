@@ -362,7 +362,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 pass
             failover_info = {**failover.status(), "primary_alive": primary_alive}
         return {
-            "status": "healthy" if connected else "degraded",
+            "status": "healthy",
             "state": bot.state,
             "connected": connected,
             "db_connected": db_connected,

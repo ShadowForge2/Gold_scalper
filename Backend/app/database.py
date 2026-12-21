@@ -21,24 +21,28 @@ def _redact_db_error(value) -> str:
     return text[:500]
 
 
-def _normalize_supabase_url(url: str) -> str:
-    if not url:
-        return url
-    try:
-        parts = urlsplit(url)
-        host = (parts.hostname or "").lower()
-        user = parts.username or ""
-        if host.endswith(".pooler.supabase.com") and user.startswith("postgres."):
-            project = user.split(".", 1)[1]
-            password = quote(unquote(parts.password or ""), safe="")
-            netloc = f"postgres:{password}@db.{project}.supabase.co:5432"
-            return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
-    except Exception:
-        pass
-    return url
+SUPABASE_POOLER_REGIONS = (
+    "us-east-1",
+    "us-east-2",
+    "us-west-1",
+    "us-west-2",
+    "eu-west-1",
+    "eu-west-2",
+    "eu-west-3",
+    "eu-central-1",
+    "eu-north-1",
+    "eu-south-1",
+    "ap-south-1",
+    "ap-southeast-1",
+    "ap-southeast-2",
+    "ap-northeast-1",
+    "ap-northeast-2",
+    "sa-east-1",
+    "ca-central-1",
+)
+
 if _env_url.startswith("postgres://"):
     _env_url = _env_url.replace("postgres://", "postgresql://", 1)
-_env_url = _normalize_supabase_url(_env_url)
 if _env_url.startswith("postgresql://") and "+" not in _env_url:
     _env_url = _env_url.replace("postgresql://", "postgresql+asyncpg://", 1)
 
@@ -267,24 +271,58 @@ ALL_TABLES_SQLITE = [*ALL_TABLES, CREATE_NOTIFICATIONS_SQLITE, CREATE_FCM_TOKENS
 ALL_TABLES_PG = [*ALL_TABLES, CREATE_NOTIFICATIONS_PG, CREATE_FCM_TOKENS, CREATE_EMAIL_LOG_INDEX]
 
 
+def _build_pooler_url(parts, user: str, host: str, port: int) -> str:
+    password = quote(unquote(parts.password or ""), safe="")
+    netloc = f"{quote(user, safe='.')}:{password}@{host}:{port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def _pg_url_candidates(url: str) -> list[str]:
+    if not url:
+        return []
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    user = parts.username or ""
+    port = parts.port or 6543
+    candidates = [url]
+    project = ""
+    if host.endswith(".pooler.supabase.com") and user.startswith("postgres."):
+        project = user.split(".", 1)[1]
+    elif host.startswith("db.") and host.endswith(".supabase.co") and user == "postgres":
+        project = host[3:-len(".supabase.co")]
+    if project:
+        for region in SUPABASE_POOLER_REGIONS:
+            candidate = _build_pooler_url(
+                parts,
+                f"postgres.{project}",
+                f"aws-0-{region}.pooler.supabase.com",
+                port,
+            )
+            if candidate not in candidates:
+                candidates.append(candidate)
+    return candidates
+
+
 async def _try_pg() -> bool:
-    global LAST_DB_ERROR
-    for attempt in range(1, 4):
-        test_db = Database(_env_url, min_size=1, max_size=1, statement_cache_size=0)
-        try:
-            await asyncio.wait_for(test_db.connect(), timeout=15)
-            await asyncio.wait_for(test_db.execute("SELECT 1"), timeout=15)
-            LAST_DB_ERROR = ""
-            return True
-        except Exception as exc:
-            LAST_DB_ERROR = f"PostgreSQL attempt {attempt}/3 failed: {_redact_db_error(exc)}"
-        finally:
+    global LAST_DB_ERROR, _env_url
+    last_error = ""
+    for url in _pg_url_candidates(_env_url):
+        for attempt in range(1, 3):
+            test_db = Database(url, min_size=1, max_size=1, statement_cache_size=0)
             try:
-                await test_db.disconnect()
-            except Exception:
-                pass
-        if attempt < 3:
-            await asyncio.sleep(1)
+                await asyncio.wait_for(test_db.connect(), timeout=15)
+                await asyncio.wait_for(test_db.execute("SELECT 1"), timeout=15)
+                _env_url = url
+                LAST_DB_ERROR = ""
+                return True
+            except Exception as exc:
+                last_error = f"{urlsplit(url).hostname} attempt {attempt}/2 failed: {_redact_db_error(exc)}"
+            finally:
+                try:
+                    await test_db.disconnect()
+                except Exception:
+                    pass
+    LAST_DB_ERROR = last_error or "PostgreSQL connection failed"
     return False
 
 
