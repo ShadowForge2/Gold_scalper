@@ -151,7 +151,7 @@ class BotPool:
                                 await dbm.execute(
                                     """INSERT INTO equity_snapshots (identifier,ts,balance,equity,pnl)
                                        VALUES (:identifier,:ts,:balance,:equity,:pnl)
-                                       ON CONFLICT(identifier,ts) DO NOTHING""",
+                                       ON CONFLICT (identifier, ts) DO NOTHING""",
                                     p,
                                 )
                             except Exception:

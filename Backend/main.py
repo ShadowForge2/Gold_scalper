@@ -42,6 +42,8 @@ def _fire_task(coro, name: str = "task"):
 async def _try_start_user_bot(ident: str, api_key: str, password: str, demo: bool, retries: int = 3):
     if bot_pool.is_running(ident):
         return
+    if failover.enabled and not await failover.can_trade():
+        return
     if not demo:
         try:
             if not await can_start_live(ident, 0.0, demo=False):
@@ -51,7 +53,13 @@ async def _try_start_user_bot(ident: str, api_key: str, password: str, demo: boo
         except Exception as e:
             bot.logger.warning(f"Sub check failed for {ident}: {e}. Will still attempt.")
     for attempt in range(1, retries + 1):
-        result = bot_pool.start(identifier=ident, api_key=api_key, password=password, demo=demo)
+        result = bot_pool.start(
+            identifier=ident,
+            api_key=api_key,
+            password=password,
+            demo=demo,
+            skip_validation=True,
+        )
         if result["success"]:
             bot.logger.info(f"Restored user bot: {ident}")
             return
@@ -302,7 +310,7 @@ async def email_scheduler_loop():
 
 async def restore_watchdog_loop():
     # Re-ensure active DB accounts are running after restarts/transient failures.
-    await asyncio.sleep(60)
+    await asyncio.sleep(10)
     while True:
         try:
             if _db_connected:
@@ -366,10 +374,7 @@ async def startup():
     if _db_connected:
         _fire_task(email_scheduler_loop(), name="email.scheduler")
         _fire_task(restore_watchdog_loop(), name="restore.watchdog")
-        if failover.enabled:
-            bot.logger.info("FAILOVER enabled — user bots start only on lease leadership")
-        else:
-            await _restore_user_bots()
+        await _restore_user_bots()
 
 
 @app.on_event("shutdown")

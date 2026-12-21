@@ -570,7 +570,13 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     dev_now = await get_device(did, force=True) or dev
                     acct_now = next((a for a in (dev_now.get("accounts") or []) if str(a.get("identifier", "")).strip().lower() == ident), None)
                     _fire_async(_auto_start_saved_account(acct_now))
-                    return {"success": True, "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])], "already_saved": True}
+                    return {
+                        "success": True,
+                        "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])],
+                        "already_saved": True,
+                        "auto_started": bool(acct_now and acct_now.get("active") and bot_pool and not bot_pool.is_running(ident)),
+                        "already_running": bool(bot_pool and bot_pool.is_running(ident)),
+                    }
 
         if existing is None:
             saved = await get_account_by_identifier(ident)
@@ -660,7 +666,13 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                         logger.warning("Auto-start previous account failed for %s: %s", ident, e)
                 _fire_async(_auto_start_prev())
                 break
-        return {"success": True, "accounts": [sanitize_account(a) for a in (dev.get("accounts") or [])]}
+        acct_now = next((a for a in (dev.get("accounts") or []) if str(a.get("identifier", "")).strip().lower() == ident), None)
+        return {
+            "success": True,
+            "accounts": [sanitize_account(a) for a in (dev.get("accounts") or [])],
+            "auto_started": bool(acct_now and acct_now.get("active") and bot_pool and not bot_pool.is_running(ident)),
+            "already_running": bool(bot_pool and bot_pool.is_running(ident)),
+        }
 
     @app.delete("/api/device/accounts/{identifier}")
     async def device_remove_account(identifier: str, device_id: str = Header(None, alias="X-Device-Id")):

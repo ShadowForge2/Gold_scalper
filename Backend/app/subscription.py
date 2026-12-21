@@ -93,6 +93,15 @@ _device_cache_ts: Dict[str, float] = {}
 _DEVICE_CACHE_TTL = 5.0
 
 
+def _invalidate_device_cache(device_id: Optional[str] = None) -> None:
+    if device_id is None:
+        _device_cache.clear()
+        _device_cache_ts.clear()
+        return
+    _device_cache.pop(device_id, None)
+    _device_cache_ts.pop(device_id, None)
+
+
 async def _cached_device(device_id: str, force: bool = False) -> Optional[Dict]:
     now = time.time()
     if not force:
@@ -104,11 +113,11 @@ async def _cached_device(device_id: str, force: bool = False) -> Optional[Dict]:
         "SELECT * FROM devices WHERE device_id = :did", {"did": device_id}
     )
     if row is None:
-        _device_cache[device_id] = None
-        _device_cache_ts[device_id] = now
+        _invalidate_device_cache(device_id)
         return None
     rows = await db_mod.fetch_all(
-        "SELECT * FROM accounts WHERE device_id = :did", {"did": device_id}
+        "SELECT * FROM accounts WHERE device_id = :did ORDER BY active DESC, (account_id IS NOT NULL) DESC, account_id DESC, identifier DESC",
+        {"did": device_id},
     )
     data = dict(row) | {"accounts": [dict(a) for a in rows]}
     _device_cache[device_id] = data
@@ -122,8 +131,10 @@ async def ensure_device(device_id: str) -> Dict:
     )
     if row:
         account_rows = await db_mod.fetch_all(
-            "SELECT * FROM accounts WHERE device_id = :did ORDER BY active DESC, rowid DESC", {"did": device_id}
+            "SELECT * FROM accounts WHERE device_id = :did ORDER BY active DESC, (account_id IS NOT NULL) DESC, account_id DESC, identifier DESC",
+            {"did": device_id},
         )
+        _invalidate_device_cache(device_id)
         return dict(row) | {"accounts": [dict(a) for a in account_rows]}
 
     now = datetime.utcnow().isoformat()
@@ -131,6 +142,7 @@ async def ensure_device(device_id: str) -> Dict:
         "INSERT INTO devices (device_id, first_seen) VALUES (:did, :fs)",
         {"did": device_id, "fs": now},
     )
+    _invalidate_device_cache(device_id)
     return {"device_id": device_id, "first_seen": now, "accounts": []}
 
 
@@ -140,7 +152,7 @@ async def get_device(device_id: str, force: bool = False) -> Optional[Dict]:
 
 async def get_accounts(device_id: str) -> List[Dict]:
     rows = await db_mod.fetch_all(
-        "SELECT * FROM accounts WHERE device_id = :did ORDER BY active DESC, rowid DESC",
+        "SELECT * FROM accounts WHERE device_id = :did ORDER BY active DESC, (account_id IS NOT NULL) DESC, account_id DESC, identifier DESC",
         {"did": device_id},
     )
     out = [dict(r) for r in rows]
@@ -283,6 +295,7 @@ async def set_account_active(identifier: str, active: bool):
         "UPDATE accounts SET active = :act WHERE identifier = :id",
         {"act": int(active), "id": identifier},
     )
+    _invalidate_device_cache()
 
 
 async def get_account_by_identifier(identifier: str) -> Optional[Dict]:
@@ -313,11 +326,13 @@ async def restore_device_by_capital_id(identifier: str, new_device_id: str,
         """SELECT device_id, api_key, identifier, password, demo, active, account_id, client_id
            FROM accounts
            WHERE identifier = :id OR (:cid IS NOT NULL AND client_id = :cid)
-           ORDER BY CASE WHEN identifier = :id THEN 0 ELSE 1 END,
-                    CASE WHEN device_id = :ndid THEN 0 ELSE 1 END,
+            ORDER BY CASE WHEN identifier = :id THEN 0 ELSE 1 END,
+                     CASE WHEN device_id = :ndid THEN 0 ELSE 1 END,
                     active DESC,
-                    rowid DESC
-           LIMIT 1""",
+                    (account_id IS NOT NULL) DESC,
+                    account_id DESC,
+                     identifier DESC
+            LIMIT 1""",
         {"id": ident, "cid": cid, "ndid": new_device_id},
     )
     if source is None:
@@ -556,19 +571,12 @@ async def record_trade_day(identifier: str, when: Optional[datetime] = None) -> 
     day = dt.date().isoformat()
     now = dt.isoformat()
     try:
-        if db_mod._pg:
-            await db_mod.execute(
-                """INSERT INTO trial_trade_days (identifier, day, placed_at)
-                   VALUES (:id, :day, :ts)
-                   ON CONFLICT (identifier, day) DO NOTHING""",
-                {"id": identifier, "day": day, "ts": now},
-            )
-        else:
-            await db_mod.execute(
-                """INSERT OR IGNORE INTO trial_trade_days (identifier, day, placed_at)
-                   VALUES (:id, :day, :ts)""",
-                {"id": identifier, "day": day, "ts": now},
-            )
+        await db_mod.execute(
+            """INSERT INTO trial_trade_days (identifier, day, placed_at)
+               VALUES (:id, :day, :ts)
+               ON CONFLICT (identifier, day) DO NOTHING""",
+            {"id": identifier, "day": day, "ts": now},
+        )
     except Exception:
         pass
     return await get_trial_trade_day_count(identifier)

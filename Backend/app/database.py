@@ -4,7 +4,9 @@ from databases import Database
 
 SQLITE_URL = "sqlite+aiosqlite:///./gold_scalper.db"
 
-_env_url = os.getenv("DATABASE_URL", "").strip()
+_env_url = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
+if _env_url.startswith("postgres://"):
+    _env_url = _env_url.replace("postgres://", "postgresql://", 1)
 if _env_url.startswith("postgresql://") and "+" not in _env_url:
     _env_url = _env_url.replace("postgresql://", "postgresql+asyncpg://", 1)
 
@@ -228,7 +230,7 @@ CREATE INDEX IF NOT EXISTS idx_email_log_lookup
 ON email_log (identifier, email_type, sent_at)
 """
 
-ALL_TABLES = [CREATE_DEVICES, CREATE_ACCOUNTS, CREATE_SUBSCRIPTIONS, CREATE_PERIODS, CREATE_PENDING_ORDERS, CREATE_PROCESSED_PAYMENTS, CREATE_EMAIL_PREFS, CREATE_EMAIL_LOG]
+ALL_TABLES = [CREATE_DEVICES, CREATE_ACCOUNTS, CREATE_SUBSCRIPTIONS, CREATE_PERIODS, CREATE_PENDING_ORDERS, CREATE_PROCESSED_PAYMENTS, CREATE_TRIAL_TRADE_DAYS, CREATE_TRADE_HISTORY, CREATE_EQUITY_SNAPSHOTS, CREATE_EMAIL_PREFS, CREATE_EMAIL_LOG]
 ALL_TABLES_SQLITE = [*ALL_TABLES, CREATE_NOTIFICATIONS_SQLITE, CREATE_FCM_TOKENS, CREATE_EMAIL_LOG_INDEX]
 ALL_TABLES_PG = [*ALL_TABLES, CREATE_NOTIFICATIONS_PG, CREATE_FCM_TOKENS, CREATE_EMAIL_LOG_INDEX]
 
@@ -271,6 +273,8 @@ async def init_db():
     global database, _env_url
     if _env_url:
         ok = await _try_pg()
+        if not ok:
+            raise RuntimeError("DATABASE_URL is configured but PostgreSQL connection failed")
         if ok:
             try:
                 db = Database(_env_url, statement_cache_size=0)
@@ -326,6 +330,8 @@ async def init_db():
                 return
             except Exception:
                 pass
+    if os.getenv("RENDER") and not _env_url:
+        raise RuntimeError("DATABASE_URL is required on Render; ephemeral SQLite loses accounts on restart")
     await _try_sqlite()
     for col in ["active"]:
         try:
