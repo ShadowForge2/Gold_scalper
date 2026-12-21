@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from databases import Database
 
 SQLITE_URL = "sqlite+aiosqlite:///./gold_scalper.db"
@@ -18,8 +19,26 @@ def _redact_db_error(value) -> str:
         text,
     )
     return text[:500]
+
+
+def _normalize_supabase_url(url: str) -> str:
+    if not url:
+        return url
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        user = parts.username or ""
+        if host.endswith(".pooler.supabase.com") and user.startswith("postgres."):
+            project = user.split(".", 1)[1]
+            password = quote(unquote(parts.password or ""), safe="")
+            netloc = f"postgres:{password}@db.{project}.supabase.co:5432"
+            return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    except Exception:
+        pass
+    return url
 if _env_url.startswith("postgres://"):
     _env_url = _env_url.replace("postgres://", "postgresql://", 1)
+_env_url = _normalize_supabase_url(_env_url)
 if _env_url.startswith("postgresql://") and "+" not in _env_url:
     _env_url = _env_url.replace("postgresql://", "postgresql+asyncpg://", 1)
 
