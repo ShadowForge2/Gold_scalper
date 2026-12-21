@@ -1,10 +1,23 @@
 import asyncio
 import os
+import re
 from databases import Database
 
 SQLITE_URL = "sqlite+aiosqlite:///./gold_scalper.db"
 
 _env_url = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
+DB_ENV_PRESENT = bool(_env_url)
+LAST_DB_ERROR = ""
+
+
+def _redact_db_error(value) -> str:
+    text = str(value)
+    text = re.sub(
+        r"(postgres(?:ql)?(?:\+asyncpg)?://)[^:\s/@]+:[^@\s/]+@",
+        r"\1***:***@",
+        text,
+    )
+    return text[:500]
 if _env_url.startswith("postgres://"):
     _env_url = _env_url.replace("postgres://", "postgresql://", 1)
 if _env_url.startswith("postgresql://") and "+" not in _env_url:
@@ -236,18 +249,24 @@ ALL_TABLES_PG = [*ALL_TABLES, CREATE_NOTIFICATIONS_PG, CREATE_FCM_TOKENS, CREATE
 
 
 async def _try_pg() -> bool:
-    test_db = Database(_env_url, min_size=1, max_size=1, statement_cache_size=0)
-    try:
-        await asyncio.wait_for(test_db.connect(), timeout=15)
-        await asyncio.wait_for(test_db.execute("SELECT 1"), timeout=15)
-        return True
-    except Exception:
-        return False
-    finally:
+    global LAST_DB_ERROR
+    for attempt in range(1, 4):
+        test_db = Database(_env_url, min_size=1, max_size=1, statement_cache_size=0)
         try:
-            await test_db.disconnect()
-        except Exception:
-            pass
+            await asyncio.wait_for(test_db.connect(), timeout=15)
+            await asyncio.wait_for(test_db.execute("SELECT 1"), timeout=15)
+            LAST_DB_ERROR = ""
+            return True
+        except Exception as exc:
+            LAST_DB_ERROR = f"PostgreSQL attempt {attempt}/3 failed: {_redact_db_error(exc)}"
+        finally:
+            try:
+                await test_db.disconnect()
+            except Exception:
+                pass
+        if attempt < 3:
+            await asyncio.sleep(1)
+    return False
 
 
 async def _try_sqlite() -> bool:
@@ -270,11 +289,11 @@ async def _try_sqlite() -> bool:
 
 
 async def init_db():
-    global database, _env_url
+    global database, _env_url, LAST_DB_ERROR
     if _env_url:
         ok = await _try_pg()
         if not ok:
-            raise RuntimeError("DATABASE_URL is configured but PostgreSQL connection failed")
+            raise RuntimeError(LAST_DB_ERROR or "DATABASE_URL is configured but PostgreSQL connection failed")
         if ok:
             try:
                 db = Database(_env_url, statement_cache_size=0)
@@ -331,8 +350,11 @@ async def init_db():
             except Exception:
                 pass
     if os.getenv("RENDER") and not _env_url:
-        raise RuntimeError("DATABASE_URL is required on Render; ephemeral SQLite loses accounts on restart")
-    await _try_sqlite()
+        LAST_DB_ERROR = "DATABASE_URL is missing on Render"
+        raise RuntimeError(LAST_DB_ERROR)
+    if not await _try_sqlite():
+        raise RuntimeError(LAST_DB_ERROR or "SQLite connection failed")
+    LAST_DB_ERROR = ""
     for col in ["active"]:
         try:
             await database.execute(f"ALTER TABLE accounts ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")

@@ -342,15 +342,16 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
     @app.api_route("/health", methods=["GET", "HEAD"])
     async def health():
         connected = bot.client is not None and bot.client.is_connected()
+        from app import database as _db_mod
         db_connected = _db_ok()
         db_type = "disconnected"
         if db_connected:
             try:
-                from app import database as _db_mod
                 url = str(getattr(_db_mod.database, "url", ""))
                 db_type = "postgresql" if "postgres" in url else "sqlite"
             except Exception:
                 db_type = "unknown"
+        db_error = "" if db_connected else getattr(_db_mod, "LAST_DB_ERROR", "")
         failover = getattr(bot, "_failover", None)
         failover_info = None
         if failover is not None:
@@ -366,6 +367,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             "connected": connected,
             "db_connected": db_connected,
             "db_type": db_type,
+            "db_env_present": bool(getattr(_db_mod, "DB_ENV_PRESENT", False)),
+            "db_error": db_error,
             "broker": cfg.BROKER,
             "symbol": bot.symbol,
             "failover": failover_info,
