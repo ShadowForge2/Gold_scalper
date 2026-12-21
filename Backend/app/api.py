@@ -345,10 +345,15 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         from app import database as _db_mod
         db_connected = _db_ok()
         db_type = "disconnected"
+        db_host = ""
+        db_accounts = -1
         if db_connected:
             try:
                 url = str(getattr(_db_mod.database, "url", ""))
                 db_type = "postgresql" if "postgres" in url else "sqlite"
+                from urllib.parse import urlsplit
+                db_host = urlsplit(url).hostname or ""
+                db_accounts = await _db_mod.fetch_val("SELECT COUNT(*) FROM accounts")
             except Exception:
                 db_type = "unknown"
         db_error = "" if db_connected else getattr(_db_mod, "LAST_DB_ERROR", "")
@@ -368,6 +373,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             "db_connected": db_connected,
             "db_type": db_type,
             "db_env_present": bool(getattr(_db_mod, "DB_ENV_PRESENT", False)),
+            "db_host": db_host,
+            "db_accounts": db_accounts,
             "db_error": db_error,
             "broker": cfg.BROKER,
             "symbol": bot.symbol,
