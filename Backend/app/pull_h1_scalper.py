@@ -8,17 +8,26 @@ per-symbol state machine so the bot can trade it live:
   ENTRY : on M5, two consecutive closes in the h1dir direction, then a
           pullback >= pull_r * ATR against it, then the next M5 close turns
           back in the h1dir direction  ->  ENTER at that close.
-  EXIT  : the exit is a BANKER — it banks as much of the move as possible and
-          never sits through a retracement waiting for the market to come back.
-          Three profit-driven exits, no time kill:
+          The 3-4 completed M5 candles BEFORE entry set the expectation:
+          strong aligned bodies with small wicks = OPTIMISTIC (let it travel);
+          wicky/doji/rejection candles = PESSIMISTIC (tiny-profit floor exit).
+  EXIT  : the exit is a BANKER — profit is locked by the broker/bot-managed
+          profit floor; a losing trade is never closed by profit logic.
+          Engine exits (pump_tip, trail, signal_flip) take precedence over the
+          profit floor, which waits as the tiny-profit fallback. On OPTIMISTIC
+          trades the floor stays off until the wave proves itself. No time kill:
             * pump_tip   - a single M5 candle whose favourable body >= pump_atr
-                           x ATR is a profit surge that may never return: bank it at
-                           that candle's close (only when already profitable).
+                           x ATR is a profit surge that may never return: bank it
+                           at that candle's close (only when net profitable).
+            * trail      - the M5 close gives back >= trail_r of the favourable
+                           wave: a retracement close, only when net profitable.
             * signal_flip— a valid pull setup fires in the OPPOSITE direction
                            (the mirrored entry trigger): the trend opposed us,
-                           so bank now.
-            * trail      — the M5 close gives back >= trail_r of the wave from
-                           entry; a backstop that banks whatever is left.
+                           so close now (may be at a loss).
+            * profit floor - the ratcheted broker stop / bot price-touch banks the
+                           protected wave once price returns to that level;
+                           pessimistic trades arm it on a tiny profit, optimistic
+                           trades wait for wave >= pump_atr x ATR before arming.
           max_hold_bars <= 0 DISABLES the horizon cap entirely (no clock).
   RE-ENTRY: only after a PROFITABLE close.
           * continuation ("buy more"): if the just-closed trade was profitable,
@@ -72,6 +81,11 @@ class PullPrevH1Scalper:
         liq_reclaim_entry: bool = True,
         liq_reclaim_max_age: int = 3,
         disaster_reeval_atr: float = 1.0,
+        regime_lookback: int = 4,
+        regime_min_body: float = 0.55,
+        regime_max_wick: float = 0.35,
+        regime_weak_wick: float = 0.50,
+        regime_strong_bars: int = 2,
     ):
         self.symbol = symbol
         self._logger = logger
@@ -113,6 +127,16 @@ class PullPrevH1Scalper:
         # of the H1 ATR is a sudden profit surge - exit at that candle's close to
         # capture the tip (only when the trade is profitable).
         self.pump_atr = float(pump_atr)
+        # Entry regime from the candles BEFORE entry. Pessimistic trades use the
+        # tiny-profit floor as the expectation exit; optimistic trades wait for
+        # a proven move before that floor arms, leaving pump/trail/flip as the
+        # opportunity-seeking exits.
+        self.regime_lookback = max(1, int(regime_lookback))
+        self.regime_min_body = float(regime_min_body)
+        self.regime_max_wick = float(regime_max_wick)
+        self.regime_weak_wick = float(regime_weak_wick)
+        self.regime_strong_bars = max(1, int(regime_strong_bars))
+        self._entry_regime = "pessimistic"
 
         # M1 cache (naive UTC, sorted, deduped); M5/H1 resampled on demand.
         self._cache = None
@@ -243,6 +267,44 @@ class PullPrevH1Scalper:
             self._liq_sweep_high = False
             self._liq_sweep_low = False
 
+    def _classify_regime(self, dirn: int, before_ts=None) -> str:
+        """Classify expectation from the M5 candles BEFORE the entry bar.
+
+        Strong aligned bodies with small wicks mean the signal is optimistic and
+        should be allowed to travel; wicky/doji/rejection candles mean a
+        pessimistic, likely-short move where the tiny-profit floor is the exit.
+        Defaults to pessimistic when the context is missing.
+        """
+        m5 = self._resample("5min")
+        if m5 is None or m5.empty or dirn == 0:
+            return "pessimistic"
+        end = before_ts if before_ts is not None else self._last_m5_ts
+        prior = m5 if end is None else m5[m5.index < end]
+        prior = prior.tail(self.regime_lookback)
+        if prior.empty:
+            return "pessimistic"
+        strong = 0
+        weak = 0
+        for _, b in prior.iterrows():
+            o = float(b["open"])
+            h = float(b["high"])
+            l = float(b["low"])
+            c = float(b["close"])
+            rng = h - l
+            if rng <= 0:
+                continue
+            body_ratio = abs(c - o) / rng
+            wick_ratio = max(h - max(o, c), min(o, c) - l) / rng
+            if ((c - o) * dirn > 0 and body_ratio >= self.regime_min_body
+                    and wick_ratio <= self.regime_max_wick):
+                strong += 1
+            if (body_ratio <= 1.0 - self.regime_min_body
+                    or wick_ratio >= self.regime_weak_wick):
+                weak += 1
+        if strong >= self.regime_strong_bars and strong > weak:
+            return "optimistic"
+        return "pessimistic"
+
     # ── warm-up ──────────────────────────────────────────────────────
 
     def warm_up(self, now_ts: float) -> bool:
@@ -286,7 +348,9 @@ class PullPrevH1Scalper:
         if atr and atr > 0:
             self._atr = float(atr)
         self._atr_entry = self._atr
-        self._log(f"adopted {direction} @ {entry_price:.2f} (atr={self._atr:.4f})")
+        self._entry_regime = self._classify_regime(self._pos)
+        self._log(f"adopted {direction} @ {entry_price:.2f} (atr={self._atr:.4f}, "
+                  f"regime={self._entry_regime})")
 
     # ── core feed ────────────────────────────────────────────────────
 
@@ -460,12 +524,15 @@ class PullPrevH1Scalper:
         if self._liquidity_blocks(dirn):
             self._log(self._liquidity_skip_msg(dirn, reason))
             return
+        regime = self._classify_regime(dirn, ts)
         self._pending = {
             "type": "enter",
             "direction": "BUY" if self._h1dir > 0 else "SELL",
             "entry": entry_px,
             "reason": reason,
+            "regime": regime,
         }
+        self._log(f"{reason} {regime} entry -> {entry_px:.2f}")
 
     def _evaluate_exit(self, ts: pd.Timestamp, row: pd.DataFrame):
         dirn = self._pos
@@ -479,21 +546,21 @@ class PullPrevH1Scalper:
             self._run_ext = max(self._run_ext, bar_high)
         else:
             self._run_ext = min(self._run_ext, bar_low)
-        # Use the bar's adverse extreme for trail detection so a single M5 candle
-        # that blows through the giveback level is banked (not ridden to a loss).
-        adverse = bar_low if dirn > 0 else bar_high
-        wave = (self._run_ext - self._entry) * dirn
-        back_wick = (self._run_ext - adverse) * dirn
         # Sudden-pump tip exit: a single M5 candle whose favorable body exceeds
         # pump_atr * ATR is treated as a profit surge - bank it at that close
-        # only when the trade is already profitable.
+        # only when the trade is already net profitable.
         body = (float(row["close"]) - float(row["open"])) * dirn
-        if self._atr > 0 and body >= self.pump_atr * self._atr and (bc - self._entry) * dirn > 0:
+        if self._atr > 0 and body >= self.pump_atr * self._atr and (bc - self._entry) * dirn > self.round_trip_price:
             self._pending = {"type": "exit", "reason": "pump_tip", "price": bc}
             return
-        if wave > 0 and back_wick >= self.trail_r * wave:
+        adverse = float(row["low"]) if dirn > 0 else float(row["high"])
+        wave = (self._run_ext - self._entry) * dirn
+        back_wick = (self._run_ext - adverse) * dirn
+        if (wave > 0 and back_wick >= self.trail_r * wave
+                and (bc - self._entry) * dirn > self.round_trip_price):
             self._pending = {"type": "exit", "reason": "trail", "price": bc}
-        elif self._h1dir == -dirn and self._pull_setup_fires(self._h1dir):
+            return
+        if self._h1dir == -dirn and self._pull_setup_fires(self._h1dir):
             # Closing opportunity: the trend has flipped against the position
             # and the SAME pull-into-H1 trigger that opens trades now fires in
             # the opposite direction. Liquidity context can veto a binary/chop
@@ -516,7 +583,10 @@ class PullPrevH1Scalper:
         self._run_ext = float(fill_price)
         self._hold = 0
         self._atr_entry = self._atr
+        self._entry_regime = str(p.get("regime", "pessimistic"))
         self._pending = None
+        self._log(f"confirmed {self._pos:+d} @ {fill_price:.2f} "
+                  f"regime={self._entry_regime}")
 
     def cancel_entry(self) -> None:
         if self._pending is not None and self._pending.get("type") == "enter":
@@ -550,6 +620,9 @@ class PullPrevH1Scalper:
             return 0.0
         wave = (self._run_ext - self._entry) * self._pos
         if wave <= self.round_trip_price:
+            return 0.0
+        if (self._entry_regime == "optimistic" and self._atr > 0
+                and wave < self.pump_atr * self._atr):
             return 0.0
         level = float(self._run_ext - (self.trail_r * wave * self._pos))
         breakeven = float(self._entry + (self.round_trip_price * self._pos))
@@ -609,6 +682,7 @@ class PullPrevH1Scalper:
         self._run_ext = 0.0
         self._hold = 0
         self._pending = None
+        self._entry_regime = "pessimistic"
         return old_pos
 
     def confirm_exit(self, exit_price: float = None) -> None:

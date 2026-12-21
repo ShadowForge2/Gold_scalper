@@ -118,6 +118,11 @@ class Bot:
                         liq_reclaim_entry=bool(getattr(cfg, "PULL_LIQ_RECLAIM_ENTRY", True)),
                         liq_reclaim_max_age=int(getattr(cfg, "PULL_LIQ_RECLAIM_MAX_AGE", 3)),
                         disaster_reeval_atr=float(getattr(cfg, "PULL_DISASTER_REEVAL_ATR", 1.0)),
+                        regime_lookback=int(getattr(cfg, "PULL_REGIME_LOOKBACK", 4)),
+                        regime_min_body=float(getattr(cfg, "PULL_REGIME_MIN_BODY", 0.55)),
+                        regime_max_wick=float(getattr(cfg, "PULL_REGIME_MAX_WICK", 0.35)),
+                        regime_weak_wick=float(getattr(cfg, "PULL_REGIME_WEAK_WICK", 0.50)),
+                        regime_strong_bars=int(getattr(cfg, "PULL_REGIME_STRONG_BARS", 2)),
                     )
                     self.logger.info(
                         f"[{sym}] Pull scalper enabled (pull {pull_eng.pull_r}R "
@@ -443,6 +448,11 @@ class Bot:
             liq_reclaim_entry=bool(getattr(cfg, "PULL_LIQ_RECLAIM_ENTRY", True)),
             liq_reclaim_max_age=int(getattr(cfg, "PULL_LIQ_RECLAIM_MAX_AGE", 3)),
             disaster_reeval_atr=float(getattr(cfg, "PULL_DISASTER_REEVAL_ATR", 1.0)),
+            regime_lookback=int(getattr(cfg, "PULL_REGIME_LOOKBACK", 4)),
+            regime_min_body=float(getattr(cfg, "PULL_REGIME_MIN_BODY", 0.55)),
+            regime_max_wick=float(getattr(cfg, "PULL_REGIME_MAX_WICK", 0.35)),
+            regime_weak_wick=float(getattr(cfg, "PULL_REGIME_WEAK_WICK", 0.50)),
+            regime_strong_bars=int(getattr(cfg, "PULL_REGIME_STRONG_BARS", 2)),
         )
 
     def _ensure_symbol_state(self, sym: str) -> None:
@@ -1063,8 +1073,14 @@ class Bot:
         eng = self._symbol_pull_engine.get(sym)
         if eng is None or not eng.in_position:
             return
+        is_long = str(pos.get("type", "BUY")).upper() == "BUY"
+        direction = 1 if is_long else -1
+        entry = float(pos.get("price_open", getattr(eng, "_entry", 0)) or getattr(eng, "_entry", 0) or 0)
+        cost = float(getattr(eng, "round_trip_price", 0) or 0)
         current_px = float(pos.get("price_current", pos.get("price_open", 0)) or 0)
         if current_px > 0:
+            if (current_px - entry) * direction <= cost:
+                return
             eng.observe_live_price(current_px)
         level = eng.trail_stop_level()
         if level <= 0:
@@ -1074,9 +1090,6 @@ class Bot:
         if pending is not None and pending.get("type") == "exit":
             return
         self._symbol_pull_disaster_stop.pop(sym, None)
-        is_long = str(pos.get("type", "BUY")).upper() == "BUY"
-        entry = float(pos.get("price_open", getattr(eng, "_entry", 0)) or getattr(eng, "_entry", 0) or 0)
-        cost = float(getattr(eng, "round_trip_price", 0) or 0)
         breakeven = entry + cost if is_long else entry - cost
         guard = getattr(cfg, "PULL_SLIP_GUARD_ATR", 0.75)
         atr = eng.atr
@@ -1142,13 +1155,16 @@ class Bot:
         current_px = float(pos.get("price_current", pos.get("price_open", 0)) or 0)
         if current_px <= 0:
             return None
+        is_long = str(pos.get("type", "BUY")).upper() == "BUY"
+        direction = 1 if is_long else -1
+        entry = float(pos.get("price_open", getattr(eng, "_entry", 0)) or getattr(eng, "_entry", 0) or 0)
+        cost = float(getattr(eng, "round_trip_price", 0) or 0)
+        if (current_px - entry) * direction <= cost:
+            return None
         eng.observe_live_price(current_px)
         level = eng.trail_stop_level()
         if level <= 0:
             return None
-        is_long = str(pos.get("type", "BUY")).upper() == "BUY"
-        entry = float(pos.get("price_open", getattr(eng, "_entry", 0)) or getattr(eng, "_entry", 0) or 0)
-        cost = float(getattr(eng, "round_trip_price", 0) or 0)
         breakeven = entry + cost if is_long else entry - cost
         if (level - breakeven) * (1 if is_long else -1) < 0:
             return None
@@ -1660,9 +1676,9 @@ class Bot:
                 return
             self._symbol_pos_missing_since[sym] = None
             self.logger.info(f"[{sym}] Position gone (external close / margin call) — resetting state")
-            # If this was a pull trade closed by the ratcheted broker stop, record
-            # it as a trail exit at the stop level so the loss shows up in history
-            # (previously this branch left it unrecorded).
+            # If this was a pull trade closed by the ratcheted profit stop, record
+            # it as a trail exit at the stop level; other external closes stay
+            # external and are never booked as a profit-floor exit.
             if eng is not None and eng.in_position:
                 fill_px = 0.0
                 if last_pos:
@@ -1670,12 +1686,20 @@ class Bot:
                     bal2 = acct2.get("balance", 0) if acct2 else 0
                     sl = last_pos.get("sl", 0) or 0
                     fill_px = float(sl) if sl else float(last_pos.get("price_current", 0) or 0)
+                    trail_level = self._symbol_pull_profit_stop.get(sym, 0.0)
+                    pos_dir = 1 if str(last_pos.get("type", "BUY")).upper() == "BUY" else -1
+                    entry_px = float(last_pos.get("price_open", getattr(eng, "_entry", 0)) or getattr(eng, "_entry", 0) or 0)
+                    cost = float(getattr(eng, "round_trip_price", 0) or 0)
+                    profit_stop_hit = trail_level > 0 and fill_px > 0 and (fill_px - entry_px) * pos_dir > cost
                     exit_data = dict(last_pos)
                     exit_data["price_current"] = fill_px
                     self.position_manager.note_closed(
-                        exit_data, exit_reason="trail",
-                        score=0, balance=bal2)
-                eng.force_flat(exit_price=fill_px or None)
+                        exit_data,
+                        exit_reason="trail" if profit_stop_hit else "external_close",
+                        score=0,
+                        balance=bal2,
+                    )
+                    eng.force_flat(exit_price=fill_px or None)
             self._symbol_states[sym] = self.STATES["IDLE"]
             self._symbol_event_start_ts[sym] = None
             self._symbol_pull_entry[sym] = False
@@ -1779,7 +1803,7 @@ class Bot:
                 if action is None or action.get("type") != "exit":
                     self._sync_pull_trail_stop(sym, pos)
                 floor_action = self._profit_floor_exit(sym, pos, eng)
-                if floor_action is not None and (action is None or action.get("reason") != "pump_tip"):
+                if floor_action is not None and (action is None or action.get("type") != "exit"):
                     action = floor_action
                 if action is None or action.get("type") != "exit":
                     # Wall-clock max_hold watchdog: the engine's exit circuit

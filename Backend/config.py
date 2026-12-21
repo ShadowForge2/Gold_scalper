@@ -264,6 +264,15 @@ PULL_MIN_H1_BARS = _env_int("PULL_MIN_H1_BARS", 30)  # completed H1 candles befo
 # is treated as a sudden pump; the trade exits at that candle's close to capture
 # the tip instead of waiting to trail.
 PULL_PUMP_ATR = _env_float("PULL_PUMP_ATR", 0.5)
+# Entry regime: the 3-4 completed M5 candles BEFORE entry decide whether the
+# trade is expected to travel. Wicky/doji/rejection candles = pessimistic, so
+# the tiny-profit floor is the expectation exit. Strong bodies with small wicks
+# = optimistic, so the floor waits until the move proves itself before it arms.
+PULL_REGIME_LOOKBACK = _env_int("PULL_REGIME_LOOKBACK", 4)
+PULL_REGIME_MIN_BODY = _env_float("PULL_REGIME_MIN_BODY", 0.55)
+PULL_REGIME_MAX_WICK = _env_float("PULL_REGIME_MAX_WICK", 0.35)
+PULL_REGIME_WEAK_WICK = _env_float("PULL_REGIME_WEAK_WICK", 0.50)
+PULL_REGIME_STRONG_BARS = _env_int("PULL_REGIME_STRONG_BARS", 2)
 # Continuation re-entry ("buy more"): after a PROFITABLE pull trade closes, if
 # the H1 signal is STILL active in that direction and price has RETRACED BACK to
 # (or beyond) the closed trade's entry (e.g. long closed after 100 -> 110, price
@@ -368,8 +377,9 @@ PULL_SYMBOL_ROUND_TRIP = {
     "US500": _env_float("PULL_ROUND_TRIP_US500", 0.80),
     "US30": _env_float("PULL_ROUND_TRIP_US30", 2.00),
 }
-# max_hold = 0 means NO time kill: the trade is held until the profit trail or
-# the pump-tip exit fires. Only the profit-based exits close the position.
+# max_hold = 0 means NO time kill: a loss is held until it turns profitable or a
+# signal flip/disaster stop closes it; profit is banked by pump_tip, profitable
+# retracement trail, signal_flip, or the tiny-profit floor as fallback.
 PULL_SYMBOL_DEFAULTS = {
     "XAUUSD": dict(pull_r=0.30, trail_r=0.15, max_hold=0),
     "US100": dict(pull_r=0.30, trail_r=0.50, max_hold=0),
