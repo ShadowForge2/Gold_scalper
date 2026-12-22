@@ -11,7 +11,7 @@ import config as cfg
 from app.bot import Bot
 from app.capital_client import CapitalClient
 from app.logger import BotLogger
-from app.subscription import can_start_live
+from app.subscription import can_start_live, record_bot_auth_failure
 
 
 STATE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "bot_states")
@@ -46,7 +46,7 @@ class BotPool:
             err_msg = temp.last_error()[1] if not ok else ""
             temp.shutdown()
             if not ok:
-                return {"success": False, "error": f"Broker authentication failed: {err_msg}"}
+                return {"success": False, "error": "Invalid credentials. Update your API key and password."}
 
         with self._lock:
             if ident in self._bots:
@@ -304,6 +304,15 @@ class BotPool:
             bot.logger.error("Failed to initialize bot with credentials")
             self._write_state(ident, {"state": "STOPPED", "error": "init_failed"})
             self._remove_bot(ident, bot)
+            auth_ident = _fmt_id(creds.get("identifier") or ident)
+            try:
+                auth_state = await record_bot_auth_failure(auth_ident)
+                if auth_state.get("locked"):
+                    message = "Authentication failed 3 times. Update your credentials to try again."
+                    bot.logger.error(f"{auth_ident}: {message}")
+                    self.add_log(auth_ident, message, "ERROR")
+            except Exception as e:
+                bot.logger.warning(f"Could not record auth failure for {auth_ident}: {e}")
             return
 
         if not creds.get("demo", True):

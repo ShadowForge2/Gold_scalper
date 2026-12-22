@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 
-from fastapi import FastAPI, Header, Request
+from fastapi import FastAPI, Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -22,6 +22,7 @@ from app.subscription import (
     ensure_device, get_device,
     add_account, remove_account, restore_device_by_capital_id,
     set_account_active, get_active_accounts, get_account_by_identifier,
+    clear_bot_auth_failure, is_bot_auth_locked, record_bot_auth_failure,
     start_trial, get_subscription,
     can_start_live, initialize_payment, verify_payment,
     verify_paystack_webhook, process_paystack_webhook,
@@ -39,6 +40,10 @@ import config as cfg
 
 import logging
 logger = logging.getLogger("GoldScalper")
+
+INVALID_CREDENTIALS_MESSAGE = "Invalid credentials. Update your API key and password."
+BOT_START_ERROR_MESSAGE = "Bot could not be started. Please try again."
+AUTH_ERROR_MARKERS = ("auth", "credential", "login", "unauthorized", "forbidden")
 
 class AddAccountRequest(BaseModel):
     api_key: str
@@ -481,6 +486,23 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         dev = await ensure_device(device_id or "unknown")
         return {"accounts": [sanitize_account(a) for a in dev.get("accounts", [])]}
 
+    @app.get("/api/device/account/exists")
+    async def device_account_exists(
+        identifier: str = Query(...),
+        device_id: str = Header(None, alias="X-Device-Id"),
+    ):
+        if not _db_ok():
+            return _no_db()
+        ident = (identifier or "").strip().lower()
+        if not ident:
+            return {"exists": False, "active": False, "credentials_locked": False}
+        acct = await get_account_by_identifier(ident)
+        return {
+            "exists": bool(acct),
+            "active": bool(acct and acct.get("active")),
+            "credentials_locked": await is_bot_auth_locked(ident),
+        }
+
     async def _auto_start_saved_account(acct: Optional[Dict]) -> Dict[str, object]:
         out = {"auto_started": False, "already_running": False}
         if not bot_pool or not acct:
@@ -489,6 +511,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not ident:
             return out
         if not bool(acct.get("active", False)):
+            return out
+        if await is_bot_auth_locked(ident):
+            logger.warning("Skipping auto-start for %s: credentials locked after repeated auth failures", ident)
+            out["error_code"] = "auth_locked"
+            out["error"] = INVALID_CREDENTIALS_MESSAGE
             return out
         if await asyncio.to_thread(bot_pool.is_running, ident):
             out["already_running"] = True
@@ -499,10 +526,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             api_key=acct.get("api_key"),
             password=acct.get("password"),
             demo=bool(acct.get("demo", True)),
-            skip_validation=True,
+            skip_validation=False,
         )
         if result.get("success"):
             await set_account_active(ident, True)
+            await clear_bot_auth_failure(ident)
             out["auto_started"] = True
             if not bool(acct.get("demo", True)):
                 try:
@@ -514,8 +542,22 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 except Exception as e:
                     logger.warning("Auto-start trial sync failed for %s: %s", ident, e)
             bot_pool.add_log(ident, "Account restored and auto-started.", "INFO")
-        elif result.get("error") != "Bot already running for this account":
-            logger.warning("Auto-start after restore failed for %s: %s", ident, result.get("error"))
+        else:
+            error_text = str(result.get("error") or "")
+            lowered = error_text.lower()
+            if "already running" in lowered:
+                out["already_running"] = True
+                return out
+            if any(marker in lowered for marker in AUTH_ERROR_MARKERS):
+                auth_state = await record_bot_auth_failure(ident)
+                out["error_code"] = "auth_locked" if auth_state.get("locked") else "invalid_credentials"
+                out["error"] = INVALID_CREDENTIALS_MESSAGE
+                bot_pool.add_log(ident, INVALID_CREDENTIALS_MESSAGE, "ERROR")
+            else:
+                out["error_code"] = "start_failed"
+                out["error"] = BOT_START_ERROR_MESSAGE
+                bot_pool.add_log(ident, BOT_START_ERROR_MESSAGE, "ERROR")
+            logger.warning("Auto-start after restore failed for %s: %s", ident, error_text)
         return out
 
     @app.post("/api/device/accounts/restore")
@@ -545,7 +587,22 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return {"ok": True, "restored": False, "account": None, "auto_started": False, "already_running": False}
 
         start_state = await _auto_start_saved_account(acct)
-        return {"ok": True, "restored": True, "account": sanitize_account(acct), **start_state}
+        response = {"ok": True, "restored": True, "account": sanitize_account(acct), **start_state}
+        error_code = start_state.get("error_code")
+        if error_code in ("invalid_credentials", "auth_locked"):
+            return JSONResponse(status_code=401, content={
+                **response,
+                "ok": False,
+                "error": INVALID_CREDENTIALS_MESSAGE,
+                "action_required": "check_credentials",
+            })
+        if error_code == "start_failed":
+            return JSONResponse(status_code=503, content={
+                **response,
+                "ok": False,
+                "error": BOT_START_ERROR_MESSAGE,
+            })
+        return response
 
     @app.post("/api/device/accounts")
     async def device_add_account(data: AddAccountRequest, request: Request, device_id: str = Header(None, alias="X-Device-Id")):
@@ -566,6 +623,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
 
         dev = await get_device(did)
         existing = None
+        locked = await is_bot_auth_locked(ident)
         if dev:
             existing = next((a for a in dev.get("accounts", [])
                              if a["identifier"].strip().lower() == ident), None)
@@ -573,7 +631,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 type_changed = bool(existing.get("demo", True)) != data.demo
                 creds_changed = existing.get("api_key") != data.api_key or existing.get("password") != data.password
                 # Already saved with identical credentials/type: no need to re-validate.
-                if not type_changed and not creds_changed:
+                if not type_changed and not creds_changed and not locked:
                     await ensure_device(did)
                     await add_account(did, data.api_key, ident, data.password, data.demo,
                                       client_id=existing.get("client_id"))
@@ -592,7 +650,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             saved = await get_account_by_identifier(ident)
             if (saved and saved.get("api_key") == data.api_key
                     and saved.get("password") == data.password
-                    and bool(saved.get("demo", True)) == data.demo):
+                    and bool(saved.get("demo", True)) == data.demo
+                    and not locked):
                 await restore_device_by_capital_id(ident, did, client_id=saved.get("client_id"))
                 await ensure_device(did)
                 await add_account(did, data.api_key, ident, data.password, data.demo,
@@ -628,7 +687,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
 
             lockout = await _auth_record_failure(key)
             content = {
-                "error": hint or f"Broker authentication failed: {err_msg}",
+                "error": INVALID_CREDENTIALS_MESSAGE,
                 "action_required": "check_credentials",
             }
             if lockout:
@@ -640,7 +699,9 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         await _auth_clear(key)
         await restore_device_by_capital_id(ident, did, client_id=customer_id)
         await ensure_device(did)
-        await add_account(did, data.api_key, ident, data.password, data.demo, client_id=customer_id)
+        await add_account(did, data.api_key, ident, data.password, data.demo,
+                          client_id=customer_id, clear_auth_failure=True,
+                          reactivate=True)
         if bot_pool and existing:
             prev_type = "demo" if existing.get("demo", True) else "live"
             new_type = "demo" if data.demo else "live"
@@ -803,6 +864,12 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if await asyncio.to_thread(bot_pool.is_running, ident):
             await set_account_active(ident, True)
             return {"message": "Bot already running for this account", "already_running": True}
+
+        if await is_bot_auth_locked(ident):
+            return JSONResponse(status_code=401, content={
+                "error": "Authentication failed repeatedly. Update your credentials to try again.",
+                "action_required": "check_credentials",
+            })
 
         if not demo:
             state_data = await asyncio.to_thread(bot_pool.get_state, ident)

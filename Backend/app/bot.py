@@ -348,7 +348,7 @@ class Bot:
             return True
         else:
             err = self.client.last_error()
-            self.logger.error(f"Authentication failed: {err}")
+            self.logger.error("Authentication failed. Update your API key and password.")
             self.state = self.STATES["STOPPED"]
             for sym in self.symbols:
                 self._symbol_states[sym] = self.STATES["STOPPED"]

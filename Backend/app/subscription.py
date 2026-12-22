@@ -20,6 +20,7 @@ from app import identity
 logger = logging.getLogger("GoldScalper")
 
 PAYSTACK_SECRET = os.getenv("PAYSTACK_SECRET_KEY", "")
+BOT_AUTH_FAILURE_LIMIT = 3
 
 _firebase_app = None
 
@@ -165,7 +166,9 @@ async def get_accounts(device_id: str) -> List[Dict]:
 
 
 async def add_account(device_id: str, api_key: str, identifier: str, password: str,
-                      demo: bool = True, client_id: Optional[str] = None) -> bool:
+                      demo: bool = True, client_id: Optional[str] = None,
+                      clear_auth_failure: bool = False,
+                      reactivate: bool = False) -> bool:
     _device_cache.pop(device_id, None)
     ident = (identifier or "").strip().lower()
     cid = (client_id or "").strip() or None
@@ -190,6 +193,8 @@ async def add_account(device_id: str, api_key: str, identifier: str, password: s
     active = int((source.get("active", 0) if source else 0) or 0)
     if same_row is not None:
         active = int(same_row.get("active", 0) or 0)
+    if reactivate:
+        active = 1
 
     if not account_id:
         for _ in range(20):
@@ -201,19 +206,25 @@ async def add_account(device_id: str, api_key: str, identifier: str, password: s
         if not account_id:
             account_id = generate_account_id()
 
-    await db_mod.execute(
-        """INSERT INTO accounts (device_id, api_key, identifier, password, demo, active, account_id, client_id)
-           VALUES (:did, :ak, :id, :pw, :dm, :act, :aid, :cid)
-           ON CONFLICT (device_id, identifier)
-           DO UPDATE SET api_key = EXCLUDED.api_key,
-                         password = EXCLUDED.password,
-                         demo = EXCLUDED.demo,
-                         active = CASE WHEN accounts.active = 1 THEN 1 ELSE EXCLUDED.active END,
-                         account_id = COALESCE(accounts.account_id, EXCLUDED.account_id),
-                         client_id = COALESCE(EXCLUDED.client_id, accounts.client_id)""",
-        {"did": device_id, "ak": api_key, "id": ident, "pw": password,
-         "dm": int(demo), "act": active, "aid": account_id, "cid": cid},
-    )
+    async with db_mod.transaction():
+        await db_mod.execute(
+            """INSERT INTO accounts (device_id, api_key, identifier, password, demo, active, account_id, client_id)
+               VALUES (:did, :ak, :id, :pw, :dm, :act, :aid, :cid)
+               ON CONFLICT (device_id, identifier)
+               DO UPDATE SET api_key = EXCLUDED.api_key,
+                             password = EXCLUDED.password,
+                             demo = EXCLUDED.demo,
+                             active = EXCLUDED.active,
+                             account_id = COALESCE(accounts.account_id, EXCLUDED.account_id),
+                             client_id = COALESCE(EXCLUDED.client_id, accounts.client_id)""",
+            {"did": device_id, "ak": api_key, "id": ident, "pw": password,
+             "dm": int(demo), "act": active, "aid": account_id, "cid": cid},
+        )
+        if clear_auth_failure:
+            await db_mod.execute(
+                "DELETE FROM bot_auth_failures WHERE identifier = :id",
+                {"id": ident},
+            )
 
     if cid:
         try:
@@ -290,6 +301,74 @@ async def remove_account(device_id: str, identifier: str) -> bool:
     return await detach_account(device_id, identifier)
 
 
+async def get_bot_auth_state(identifier: str) -> Dict:
+    ident = (identifier or "").strip().lower()
+    if not ident:
+        return {"identifier": "", "failures": 0, "locked": False}
+    row = await db_mod.fetch_one(
+        "SELECT identifier, failures, locked, updated_at FROM bot_auth_failures WHERE identifier = :id",
+        {"id": ident},
+    )
+    if not row:
+        return {"identifier": ident, "failures": 0, "locked": False, "updated_at": None}
+    return {
+        "identifier": ident,
+        "failures": int(row.get("failures") or 0),
+        "locked": bool(row.get("locked")),
+        "updated_at": row.get("updated_at"),
+    }
+
+
+async def is_bot_auth_locked(identifier: str) -> bool:
+    state = await get_bot_auth_state(identifier)
+    return bool(state.get("locked") or int(state.get("failures") or 0) >= BOT_AUTH_FAILURE_LIMIT)
+
+
+async def record_bot_auth_failure(identifier: str) -> Dict:
+    ident = (identifier or "").strip().lower()
+    if not ident:
+        return {"identifier": "", "failures": 0, "locked": False}
+
+    async def _write():
+        row = await db_mod.fetch_one(
+            "SELECT failures, locked FROM bot_auth_failures WHERE identifier = :id",
+            {"id": ident},
+        )
+        failures = int(row.get("failures") or 0) + 1 if row else 1
+        locked = bool(row.get("locked")) if row else False
+        if failures >= BOT_AUTH_FAILURE_LIMIT:
+            locked = True
+        now = datetime.utcnow().isoformat()
+        await db_mod.execute(
+            """INSERT INTO bot_auth_failures (identifier, failures, locked, updated_at)
+               VALUES (:id, :failures, :locked, :updated)
+               ON CONFLICT (identifier) DO UPDATE SET
+                   failures = EXCLUDED.failures,
+                   locked = EXCLUDED.locked,
+                   updated_at = EXCLUDED.updated_at""",
+            {"id": ident, "failures": failures, "locked": int(locked), "updated": now},
+        )
+        if locked:
+            await db_mod.execute(
+                "UPDATE accounts SET active = 0 WHERE identifier = :id",
+                {"id": ident},
+            )
+            _invalidate_device_cache()
+        return {"identifier": ident, "failures": failures, "locked": locked, "updated_at": now}
+
+    future = _schedule_on_main(_write())
+    if future is not None:
+        return await asyncio.wrap_future(future)
+    return await _write()
+
+
+async def clear_bot_auth_failure(identifier: str):
+    ident = (identifier or "").strip().lower()
+    if not ident:
+        return
+    await db_mod.execute("DELETE FROM bot_auth_failures WHERE identifier = :id", {"id": ident})
+
+
 async def set_account_active(identifier: str, active: bool):
     await db_mod.execute(
         "UPDATE accounts SET active = :act WHERE identifier = :id",
@@ -308,8 +387,13 @@ async def get_account_by_identifier(identifier: str) -> Optional[Dict]:
 
 async def get_active_accounts() -> List[Dict]:
     rows = await db_mod.fetch_all(
-        """SELECT DISTINCT identifier, api_key, password, demo, account_id
-           FROM accounts WHERE active = 1"""
+        """SELECT DISTINCT a.identifier, a.api_key, a.password, a.demo, a.account_id
+           FROM accounts a
+           LEFT JOIN bot_auth_failures f ON f.identifier = a.identifier
+           WHERE a.active = 1
+             AND COALESCE(f.locked, 0) = 0
+             AND COALESCE(f.failures, 0) < :limit""",
+        {"limit": BOT_AUTH_FAILURE_LIMIT},
     )
     return [dict(r) for r in rows]
 
