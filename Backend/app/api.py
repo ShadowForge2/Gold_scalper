@@ -18,11 +18,15 @@ import uvicorn
 
 from app.bot import Bot
 from app.bot_pool import BotPool
+from app.auth_failures import (
+    clear_auth_failures,
+    is_auth_dropped,
+    record_auth_failure,
+)
 from app.subscription import (
     ensure_device, get_device,
     add_account, remove_account, restore_device_by_capital_id,
     set_account_active, get_active_accounts, get_account_by_identifier,
-    clear_bot_auth_failure, is_bot_auth_locked, record_bot_auth_failure,
     start_trial, get_subscription,
     can_start_live, initialize_payment, verify_payment,
     verify_paystack_webhook, process_paystack_webhook,
@@ -42,6 +46,7 @@ import logging
 logger = logging.getLogger("GoldScalper")
 
 INVALID_CREDENTIALS_MESSAGE = "Invalid credentials. Update your API key and password."
+RESTORE_INVALID_CREDENTIALS_MESSAGE = "Account restore failed: invalid credentials. Consider changing your API key."
 BOT_START_ERROR_MESSAGE = "Bot could not be started. Please try again."
 AUTH_ERROR_MARKERS = ("auth", "credential", "login", "unauthorized", "forbidden")
 
@@ -495,12 +500,12 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return _no_db()
         ident = (identifier or "").strip().lower()
         if not ident:
-            return {"exists": False, "active": False, "credentials_locked": False}
+            return {"exists": False, "active": False, "credentials_dropped": False}
         acct = await get_account_by_identifier(ident)
         return {
             "exists": bool(acct),
             "active": bool(acct and acct.get("active")),
-            "credentials_locked": await is_bot_auth_locked(ident),
+            "credentials_dropped": is_auth_dropped(ident),
         }
 
     async def _auto_start_saved_account(acct: Optional[Dict]) -> Dict[str, object]:
@@ -512,10 +517,10 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return out
         if not bool(acct.get("active", False)):
             return out
-        if await is_bot_auth_locked(ident):
-            logger.warning("Skipping auto-start for %s: credentials locked after repeated auth failures", ident)
-            out["error_code"] = "auth_locked"
-            out["error"] = INVALID_CREDENTIALS_MESSAGE
+        if is_auth_dropped(ident):
+            logger.warning("Skipping auto-start for %s: stopped after repeated auth failures", ident)
+            out["error_code"] = "auth_dropped"
+            out["error"] = RESTORE_INVALID_CREDENTIALS_MESSAGE
             return out
         if await asyncio.to_thread(bot_pool.is_running, ident):
             out["already_running"] = True
@@ -530,7 +535,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         )
         if result.get("success"):
             await set_account_active(ident, True)
-            await clear_bot_auth_failure(ident)
+            clear_auth_failures(ident)
             out["auto_started"] = True
             if not bool(acct.get("demo", True)):
                 try:
@@ -549,10 +554,10 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 out["already_running"] = True
                 return out
             if any(marker in lowered for marker in AUTH_ERROR_MARKERS):
-                auth_state = await record_bot_auth_failure(ident)
-                out["error_code"] = "auth_locked" if auth_state.get("locked") else "invalid_credentials"
-                out["error"] = INVALID_CREDENTIALS_MESSAGE
-                bot_pool.add_log(ident, INVALID_CREDENTIALS_MESSAGE, "ERROR")
+                auth_state = record_auth_failure(ident)
+                out["error_code"] = "auth_dropped" if auth_state.get("dropped") else "invalid_credentials"
+                out["error"] = RESTORE_INVALID_CREDENTIALS_MESSAGE
+                bot_pool.add_log(ident, RESTORE_INVALID_CREDENTIALS_MESSAGE, "ERROR")
             else:
                 out["error_code"] = "start_failed"
                 out["error"] = BOT_START_ERROR_MESSAGE
@@ -589,11 +594,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         start_state = await _auto_start_saved_account(acct)
         response = {"ok": True, "restored": True, "account": sanitize_account(acct), **start_state}
         error_code = start_state.get("error_code")
-        if error_code in ("invalid_credentials", "auth_locked"):
+        if error_code in ("invalid_credentials", "auth_dropped"):
             return JSONResponse(status_code=401, content={
                 **response,
                 "ok": False,
-                "error": INVALID_CREDENTIALS_MESSAGE,
+                "error": RESTORE_INVALID_CREDENTIALS_MESSAGE,
                 "action_required": "check_credentials",
             })
         if error_code == "start_failed":
@@ -623,7 +628,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
 
         dev = await get_device(did)
         existing = None
-        locked = await is_bot_auth_locked(ident)
+        dropped = is_auth_dropped(ident)
         if dev:
             existing = next((a for a in dev.get("accounts", [])
                              if a["identifier"].strip().lower() == ident), None)
@@ -631,7 +636,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 type_changed = bool(existing.get("demo", True)) != data.demo
                 creds_changed = existing.get("api_key") != data.api_key or existing.get("password") != data.password
                 # Already saved with identical credentials/type: no need to re-validate.
-                if not type_changed and not creds_changed and not locked:
+                if not type_changed and not creds_changed and not dropped:
                     await ensure_device(did)
                     await add_account(did, data.api_key, ident, data.password, data.demo,
                                       client_id=existing.get("client_id"))
@@ -651,7 +656,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             if (saved and saved.get("api_key") == data.api_key
                     and saved.get("password") == data.password
                     and bool(saved.get("demo", True)) == data.demo
-                    and not locked):
+                    and not dropped):
                 await restore_device_by_capital_id(ident, did, client_id=saved.get("client_id"))
                 await ensure_device(did)
                 await add_account(did, data.api_key, ident, data.password, data.demo,
@@ -676,7 +681,9 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not ok:
             # If credentials are unchanged on an existing record, keep the saved account
             # instead of failing the whole save on a transient broker/auth hiccup.
-            if existing and existing.get("api_key") == data.api_key and existing.get("password") == data.password and bool(existing.get("demo", True)) == data.demo:
+            if (not dropped and existing and existing.get("api_key") == data.api_key
+                    and existing.get("password") == data.password
+                    and bool(existing.get("demo", True)) == data.demo):
                 logger.warning("Capital.com revalidation failed for existing %s; keeping saved account: %s", ident, err_msg)
                 await ensure_device(did)
                 await add_account(did, data.api_key, ident, data.password, data.demo,
@@ -697,11 +704,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return JSONResponse(status_code=401, content=content)
 
         await _auth_clear(key)
+        clear_auth_failures(ident)
         await restore_device_by_capital_id(ident, did, client_id=customer_id)
         await ensure_device(did)
         await add_account(did, data.api_key, ident, data.password, data.demo,
-                          client_id=customer_id, clear_auth_failure=True,
-                          reactivate=True)
+                          client_id=customer_id)
         if bot_pool and existing:
             prev_type = "demo" if existing.get("demo", True) else "live"
             new_type = "demo" if data.demo else "live"
@@ -865,9 +872,9 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             await set_account_active(ident, True)
             return {"message": "Bot already running for this account", "already_running": True}
 
-        if await is_bot_auth_locked(ident):
+        if is_auth_dropped(ident):
             return JSONResponse(status_code=401, content={
-                "error": "Authentication failed repeatedly. Update your credentials to try again.",
+                "error": RESTORE_INVALID_CREDENTIALS_MESSAGE,
                 "action_required": "check_credentials",
             })
 

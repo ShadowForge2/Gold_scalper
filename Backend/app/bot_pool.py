@@ -11,7 +11,8 @@ import config as cfg
 from app.bot import Bot
 from app.capital_client import CapitalClient
 from app.logger import BotLogger
-from app.subscription import can_start_live, record_bot_auth_failure
+from app.auth_failures import record_auth_failure
+from app.subscription import can_start_live
 
 
 STATE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "bot_states")
@@ -305,14 +306,11 @@ class BotPool:
             self._write_state(ident, {"state": "STOPPED", "error": "init_failed"})
             self._remove_bot(ident, bot)
             auth_ident = _fmt_id(creds.get("identifier") or ident)
-            try:
-                auth_state = await record_bot_auth_failure(auth_ident)
-                if auth_state.get("locked"):
-                    message = "Authentication failed 3 times. Update your credentials to try again."
-                    bot.logger.error(f"{auth_ident}: {message}")
-                    self.add_log(auth_ident, message, "ERROR")
-            except Exception as e:
-                bot.logger.warning(f"Could not record auth failure for {auth_ident}: {e}")
+            auth_state = record_auth_failure(auth_ident)
+            if auth_state.get("dropped"):
+                message = "Authentication failed 3 times. Stopping retries for this account."
+                bot.logger.error(f"{auth_ident}: {message}")
+                self.add_log(auth_ident, message, "ERROR")
             return
 
         if not creds.get("demo", True):

@@ -7,14 +7,13 @@ from app.bot import Bot
 from app.bot_pool import BotPool
 from app import database as db_mod
 from app.database import init_db
+from app.auth_failures import is_auth_dropped, record_auth_failure
 from app.subscription import (
     get_active_accounts,
     can_start_live,
     start_trial,
     get_subscription,
     get_account_by_identifier,
-    is_bot_auth_locked,
-    record_bot_auth_failure,
 )
 from app.failover import FailoverManager, HEARTBEAT_INTERVAL, OP_TIMEOUT
 from app import email_service
@@ -50,8 +49,8 @@ def _fire_task(coro, name: str = "task"):
 async def _try_start_user_bot(ident: str, api_key: str, password: str, demo: bool, retries: int = 3):
     if bot_pool.is_running(ident):
         return
-    if await is_bot_auth_locked(ident):
-        bot.logger.warning(f"Skipping restore for {ident}: credentials locked after repeated auth failures")
+    if is_auth_dropped(ident):
+        bot.logger.warning(f"Skipping restore for {ident}: stopped after repeated auth failures")
         return
     if failover.enabled and not await failover.can_trade():
         return
@@ -79,9 +78,9 @@ async def _try_start_user_bot(ident: str, api_key: str, password: str, demo: boo
             return
         bot.logger.warning(f"Restore attempt {attempt}/{retries} failed for {ident}: {err}")
         if any(marker in err.lower() for marker in ("auth", "credential", "login")):
-            auth_state = await record_bot_auth_failure(ident)
-            if auth_state.get("locked"):
-                bot.logger.error(f"Credentials locked for {ident} after repeated auth failures")
+            auth_state = record_auth_failure(ident)
+            if auth_state.get("dropped"):
+                bot.logger.error(f"Stopped trying {ident} after repeated auth failures")
                 return
         if attempt < retries:
             await asyncio.sleep(min(10 * attempt, 30))
