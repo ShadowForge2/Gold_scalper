@@ -131,63 +131,6 @@ def _pick_account(dev: Optional[Dict], identifier: str = None, prefer_demo: Opti
     return accts[0]
 
 
-# ── Credential validation guard ──────────────────────────────────────
-# In-memory failed-attempt tracking keyed by "device_id|ip". Protects the
-# /api/device/accounts endpoint from credential stuffing / brute forcing.
-_AUTH_MAX_ATTEMPTS = int(os.environ.get("AUTH_MAX_ATTEMPTS", "5"))
-_AUTH_LOCKOUT_SECONDS = int(os.environ.get("AUTH_LOCKOUT_SECONDS", "300"))
-_AUTH_ATTEMPTS: Dict[str, Dict] = {}
-_AUTH_LOCK = asyncio.Lock()
-
-
-def _auth_key(request: Request, device_id: str) -> str:
-    ip = request.client.host if request.client else "unknown"
-    return f"{device_id or 'unknown'}|{ip}"
-
-
-async def _auth_locked(key: str) -> Optional[int]:
-    """Return seconds remaining on lockout, or None if not locked."""
-    async with _AUTH_LOCK:
-        entry = _AUTH_ATTEMPTS.get(key)
-        if not entry:
-            return None
-        if entry.get("locked_until", 0) > time.time():
-            return int(entry["locked_until"] - time.time()) + 1
-        return None
-
-
-async def _auth_record_failure(key: str) -> Optional[int]:
-    """Record a failed attempt; returns lockout seconds if now locked out."""
-    async with _AUTH_LOCK:
-        now = time.time()
-        _prune_auth_entries(now)
-        entry = _AUTH_ATTEMPTS.setdefault(key, {"count": 0, "first": now, "locked_until": 0})
-        if entry["locked_until"] > now:
-            return int(entry["locked_until"] - now) + 1
-        if now - entry["first"] > 3600:
-            entry["count"] = 0
-            entry["first"] = now
-        entry["count"] += 1
-        if entry["count"] >= _AUTH_MAX_ATTEMPTS:
-            entry["locked_until"] = now + _AUTH_LOCKOUT_SECONDS
-            entry["count"] = 0
-            return _AUTH_LOCKOUT_SECONDS
-        return None
-
-
-def _prune_auth_entries(now: float) -> None:
-    """Drop tracking entries idle for over an hour to bound memory."""
-    stale = [k for k, v in _AUTH_ATTEMPTS.items()
-             if now - max(v.get("first", 0), v.get("locked_until", 0)) > 3600]
-    for k in stale:
-        _AUTH_ATTEMPTS.pop(k, None)
-
-
-async def _auth_clear(key: str) -> None:
-    async with _AUTH_LOCK:
-        _AUTH_ATTEMPTS.pop(key, None)
-
-
 # ── Polling rate limiter ──────────────────────────────────────────────
 # Per-device sliding window limiter for high-frequency polling endpoints.
 # Returns the last cached response silently when exceeded — never shows
@@ -615,95 +558,30 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return _no_db()
         did = device_id or "unknown"
         ident = data.identifier
-        key = _auth_key(request, did)
-
-        remaining = await _auth_locked(key)
-        if remaining:
-            logger.warning("Auth attempts throttled for %s (%ss remaining)", did, remaining)
-            return JSONResponse(status_code=429, content={
-                "error": f"Too many failed attempts. Try again in {remaining} seconds.",
-                "retry_after": remaining,
-                "action_required": "wait",
-            })
-
         dev = await get_device(did)
         existing = None
-        dropped = is_auth_dropped(ident)
         if dev:
             existing = next((a for a in dev.get("accounts", [])
                              if a["identifier"].strip().lower() == ident), None)
-            if existing:
-                type_changed = bool(existing.get("demo", True)) != data.demo
-                creds_changed = existing.get("api_key") != data.api_key or existing.get("password") != data.password
-                # Already saved with identical credentials/type: no need to re-validate.
-                if not type_changed and not creds_changed and not dropped:
-                    await ensure_device(did)
-                    await add_account(did, data.api_key, ident, data.password, data.demo,
-                                      client_id=existing.get("client_id"))
-                    dev_now = await get_device(did, force=True) or dev
-                    acct_now = next((a for a in (dev_now.get("accounts") or []) if str(a.get("identifier", "")).strip().lower() == ident), None)
-                    _fire_async(_auto_start_saved_account(acct_now))
-                    return {
-                        "success": True,
-                        "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])],
-                        "already_saved": True,
-                        "auto_started": bool(acct_now and acct_now.get("active") and bot_pool and not bot_pool.is_running(ident)),
-                        "already_running": bool(bot_pool and bot_pool.is_running(ident)),
-                    }
-
-        if existing is None:
-            saved = await get_account_by_identifier(ident)
-            if (saved and saved.get("api_key") == data.api_key
-                    and saved.get("password") == data.password
-                    and bool(saved.get("demo", True)) == data.demo
-                    and not dropped):
-                await restore_device_by_capital_id(ident, did, client_id=saved.get("client_id"))
-                await ensure_device(did)
-                await add_account(did, data.api_key, ident, data.password, data.demo,
-                                  client_id=saved.get("client_id"))
-                dev_now = await get_device(did, force=True) or dev
-                acct_now = next((a for a in (dev_now.get("accounts") or []) if str(a.get("identifier", "")).strip().lower() == ident), None)
-                _fire_async(_auto_start_saved_account(acct_now))
-                return {"success": True, "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])], "already_saved": True}
 
         def _validate_creds():
             c = CapitalClient()
             c._timeout = 10
             ok = c.initialize(api_key=data.api_key, identifier=ident, password=data.password, demo=data.demo)
-            hint = c.last_error_hint()
             last_err = c.last_error()
             err_msg = str(last_err[1]) if last_err and len(last_err) > 1 else str(last_err or "")
             cid = getattr(c, "client_id", None)
             c.shutdown()
-            return ok, hint, err_msg, cid
+            return ok, err_msg, cid
 
-        ok, hint, err_msg, customer_id = await asyncio.to_thread(_validate_creds)
+        ok, err_msg, customer_id = await asyncio.to_thread(_validate_creds)
         if not ok:
-            # If credentials are unchanged on an existing record, keep the saved account
-            # instead of failing the whole save on a transient broker/auth hiccup.
-            if (not dropped and existing and existing.get("api_key") == data.api_key
-                    and existing.get("password") == data.password
-                    and bool(existing.get("demo", True)) == data.demo):
-                logger.warning("Capital.com revalidation failed for existing %s; keeping saved account: %s", ident, err_msg)
-                await ensure_device(did)
-                await add_account(did, data.api_key, ident, data.password, data.demo,
-                                  client_id=existing.get("client_id") or customer_id)
-                dev_now = await get_device(did, force=True) or dev
-                return {"success": True, "accounts": [sanitize_account(a) for a in (dev_now.get("accounts") or [])], "already_saved": True}
             logger.warning("Capital.com auth failed for %s with demo=%s: %s", ident, data.demo, err_msg)
-
-            lockout = await _auth_record_failure(key)
-            content = {
+            return JSONResponse(status_code=401, content={
                 "error": INVALID_CREDENTIALS_MESSAGE,
                 "action_required": "check_credentials",
-            }
-            if lockout:
-                content["error"] = f"Too many failed attempts. Try again in {lockout} seconds."
-                content["retry_after"] = lockout
-                content["action_required"] = "wait"
-            return JSONResponse(status_code=401, content=content)
+            })
 
-        await _auth_clear(key)
         clear_auth_failures(ident)
         await restore_device_by_capital_id(ident, did, client_id=customer_id)
         await ensure_device(did)
