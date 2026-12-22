@@ -306,6 +306,48 @@ async def get_account_by_identifier(identifier: str) -> Optional[Dict]:
     return dict(row) if row else None
 
 
+async def get_account_by_client_id(client_id: str) -> Optional[Dict]:
+    cid = (client_id or "").strip()
+    if not cid:
+        return None
+    row = await db_mod.fetch_one(
+        """SELECT api_key, identifier, password, demo, active, account_id, client_id, device_id
+           FROM accounts
+           WHERE client_id = :cid
+           ORDER BY CASE WHEN active = 1 THEN 0 ELSE 1 END,
+                    CASE WHEN device_id LIKE 'detached:%' THEN 1 ELSE 0 END
+           LIMIT 1""",
+        {"cid": cid},
+    )
+    return dict(row) if row else None
+
+
+async def update_credentials_by_client_id(client_id: str, api_key: str,
+                                          password: str, demo: bool) -> None:
+    cid = (client_id or "").strip()
+    if not cid:
+        return
+    await db_mod.execute(
+        """UPDATE accounts SET api_key = :ak, password = :pw, demo = :dm
+           WHERE client_id = :cid""",
+        {"ak": api_key, "pw": password, "dm": int(demo), "cid": cid},
+    )
+    _invalidate_device_cache()
+    identity.invalidate(cid)
+
+
+async def delete_device_account(device_id: str, identifier: str) -> None:
+    ident = (identifier or "").strip().lower()
+    if not ident:
+        return
+    await db_mod.execute(
+        "DELETE FROM accounts WHERE device_id = :did AND identifier = :id",
+        {"did": device_id, "id": ident},
+    )
+    _invalidate_device_cache(device_id)
+    identity.invalidate(ident)
+
+
 async def get_active_accounts() -> List[Dict]:
     rows = await db_mod.fetch_all(
         """SELECT DISTINCT identifier, api_key, password, demo, account_id

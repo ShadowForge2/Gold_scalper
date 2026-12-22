@@ -27,6 +27,7 @@ from app.subscription import (
     ensure_device, get_device,
     add_account, remove_account, restore_device_by_capital_id,
     set_account_active, get_active_accounts, get_account_by_identifier,
+    get_account_by_client_id, update_credentials_by_client_id, delete_device_account,
     start_trial, get_subscription,
     can_start_live, initialize_payment, verify_payment,
     verify_paystack_webhook, process_paystack_webhook,
@@ -451,6 +452,22 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             "credentials_dropped": is_auth_dropped(ident),
         }
 
+    @app.get("/api/device/status")
+    async def device_status(device_id: str = Header(None, alias="X-Device-Id")):
+        if not _db_ok():
+            return _no_db()
+        dev = await get_device(device_id or "unknown")
+        acct = _pick_account(dev)
+        registered = bool(acct)
+        identifier = str(acct.get("identifier") or "").strip().lower() if acct else None
+        return {
+            "registered": registered,
+            "exists": registered,
+            "needs_registration": not registered,
+            "active": bool(acct and acct.get("active")),
+            "identifier": identifier,
+        }
+
     async def _auto_start_saved_account(acct: Optional[Dict]) -> Dict[str, object]:
         out = {"auto_started": False, "already_running": False}
         if not bot_pool or not acct:
@@ -582,11 +599,39 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 "action_required": "check_credentials",
             })
 
-        clear_auth_failures(ident)
-        await restore_device_by_capital_id(ident, did, client_id=customer_id)
-        await ensure_device(did)
-        await add_account(did, data.api_key, ident, data.password, data.demo,
-                          client_id=customer_id)
+        canonical = await get_account_by_client_id(customer_id) if customer_id else None
+        canonical_ident = str(canonical.get("identifier") or "").strip().lower() if canonical else ident
+        merged = bool(canonical_ident and canonical_ident != ident)
+        notice = None
+        if merged:
+            await delete_device_account(did, ident)
+            await restore_device_by_capital_id(canonical_ident, did, client_id=customer_id)
+            await ensure_device(did)
+            await add_account(did, data.api_key, canonical_ident, data.password, data.demo,
+                              client_id=customer_id)
+            await update_credentials_by_client_id(customer_id, data.api_key,
+                                                  data.password, data.demo)
+            await set_account_active(canonical_ident, True)
+            clear_auth_failures(canonical_ident)
+            clear_auth_failures(ident)
+            await identity.migrate_key(ident, customer_id)
+            identity.invalidate(ident)
+            identity.invalidate(customer_id)
+            notice = (
+                f"An account already exists with the email {canonical_ident}. "
+                "Logging in with your updated API key and password."
+            )
+            await create_notification(
+                canonical_ident, "account_merge", "Existing account found",
+                notice, {"previous_email": ident},
+            )
+            ident = canonical_ident
+        else:
+            clear_auth_failures(ident)
+            await restore_device_by_capital_id(ident, did, client_id=customer_id)
+            await ensure_device(did)
+            await add_account(did, data.api_key, ident, data.password, data.demo,
+                              client_id=customer_id)
         if bot_pool and existing:
             prev_type = "demo" if existing.get("demo", True) else "live"
             new_type = "demo" if data.demo else "live"
@@ -628,6 +673,9 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             "accounts": [sanitize_account(a) for a in (dev.get("accounts") or [])],
             "auto_started": bool(acct_now and acct_now.get("active") and bot_pool and not bot_pool.is_running(ident)),
             "already_running": bool(bot_pool and bot_pool.is_running(ident)),
+            "merged": merged,
+            "canonical_identifier": ident if merged else None,
+            "notice": notice,
         }
 
     @app.delete("/api/device/accounts/{identifier}")
