@@ -575,11 +575,6 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return _no_db()
         did = device_id or "unknown"
         ident = data.identifier
-        dev = await get_device(did)
-        existing = None
-        if dev:
-            existing = next((a for a in dev.get("accounts", [])
-                             if a["identifier"].strip().lower() == ident), None)
 
         def _validate_creds():
             c = CapitalClient()
@@ -598,6 +593,12 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 "error": INVALID_CREDENTIALS_MESSAGE,
                 "action_required": "check_credentials",
             })
+
+        dev = await get_device(did)
+        existing = None
+        if dev:
+            existing = next((a for a in dev.get("accounts", [])
+                             if a["identifier"].strip().lower() == ident), None)
 
         canonical = await get_account_by_client_id(customer_id) if customer_id else None
         canonical_ident = str(canonical.get("identifier") or "").strip().lower() if canonical else ident
