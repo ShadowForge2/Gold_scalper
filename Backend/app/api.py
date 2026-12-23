@@ -644,7 +644,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 "action_required": "check_credentials",
             })
 
-        try:
+        async def _save_account():
             dev = await get_device(did)
             existing = None
             if dev:
@@ -655,44 +655,45 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             canonical_ident = str(canonical.get("identifier") or "").strip().lower() if canonical else ident
             merged = bool(canonical_ident and canonical_ident != ident)
             notice = None
+            save_ident = ident
             if merged:
                 await delete_device_account(did, ident)
                 await restore_device_by_capital_id(canonical_ident, did, client_id=customer_id)
-                await ensure_device(did)
                 await add_account(did, data.api_key, canonical_ident, data.password, data.demo,
                                   client_id=customer_id)
                 await update_credentials_by_client_id(customer_id, data.api_key,
                                                       data.password, data.demo)
-                await set_account_active(canonical_ident, True)
+                try:
+                    await set_account_active(canonical_ident, True)
+                except Exception:
+                    pass
                 clear_auth_failures(canonical_ident)
                 clear_auth_failures(ident)
-                await identity.migrate_key(ident, customer_id)
+                try:
+                    await identity.migrate_key(ident, customer_id)
+                except Exception:
+                    pass
                 identity.invalidate(ident)
                 identity.invalidate(customer_id)
                 notice = (
                     f"An account already exists with the email {canonical_ident}. "
                     "Logging in with your updated API key and password."
                 )
-                try:
-                    await create_notification(
-                        canonical_ident, "account_merge", "Existing account found",
-                        notice, {"previous_email": ident},
-                    )
-                except Exception:
-                    pass
-                ident = canonical_ident
+                save_ident = canonical_ident
             else:
                 clear_auth_failures(ident)
                 await restore_device_by_capital_id(ident, did, client_id=customer_id)
-                await ensure_device(did)
                 await add_account(did, data.api_key, ident, data.password, data.demo,
                                   client_id=customer_id)
             if bot_pool and existing:
                 prev_type = "demo" if existing.get("demo", True) else "live"
                 new_type = "demo" if data.demo else "live"
                 if prev_type != new_type:
-                    bot_pool.add_log(ident, f"Account switched from {prev_type} to {new_type}.", "INFO")
-            dev = await get_device(did)
+                    bot_pool.add_log(save_ident, f"Account switched from {prev_type} to {new_type}.", "INFO")
+            return existing, merged, notice, save_ident
+
+        try:
+            existing, merged, notice, ident = await asyncio.wait_for(_save_account(), timeout=25)
         except Exception as exc:
             logger.warning("Account save failed for %s after validation: %s", ident, exc)
             return JSONResponse(status_code=503, content={
