@@ -82,20 +82,30 @@ def _make_database(url: str):
 
 async def _reset_connection():
     global database
-    try:
-        old = database
-        if getattr(old, "is_connected", False):
-            await asyncio.wait_for(old.disconnect(), timeout=5)
-    except Exception:
-        pass
+    old = database
     if not _env_url:
+        try:
+            if getattr(old, "is_connected", False):
+                await asyncio.wait_for(old.disconnect(), timeout=5)
+        except Exception:
+            pass
         return
+    fresh = _make_database(_env_url)
     try:
-        fresh = _make_database(_env_url)
         await asyncio.wait_for(fresh.connect(), timeout=10)
         database = fresh
+        try:
+            if old is not fresh and getattr(old, "is_connected", False):
+                await asyncio.wait_for(old.disconnect(), timeout=5)
+        except Exception:
+            pass
     except Exception:
-        pass
+        try:
+            if getattr(fresh, "is_connected", False):
+                await asyncio.wait_for(fresh.disconnect(), timeout=5)
+        except Exception:
+            pass
+        # keep previous database object; caller may retry
 
 
 async def _serialized(coro_factory):
@@ -111,14 +121,11 @@ async def _serialized(coro_factory):
                 isinstance(e, (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError))
                 or "timeout" in msg
                 or "cancel" in msg
+                or "databasebackend is not running" in msg
+                or "is not connected" in msg
                 or any(m in msg for m in _LOCKED_MARKERS)
             )
             if isinstance(e, asyncio.CancelledError):
-                # release waiter state, then propagate cancellation
-                try:
-                    asyncio.get_running_loop().create_task(_reset_connection())
-                except Exception:
-                    pass
                 raise
             if attempt == 2 or not retryable:
                 raise
