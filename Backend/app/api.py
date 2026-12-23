@@ -581,21 +581,38 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         ident = data.identifier
 
         def _validate_creds():
-            c = CapitalClient()
-            c._timeout = 10
-            ok = c.initialize(api_key=data.api_key, identifier=ident, password=data.password, demo=data.demo)
-            last_err = c.last_error()
-            err_msg = str(last_err[1]) if last_err and len(last_err) > 1 else str(last_err or "")
-            cid = getattr(c, "client_id", None)
-            c.shutdown()
-            return ok, err_msg, cid
+            import requests
+            base = ("https://demo-api-capital.backend-capital.com" if data.demo
+                    else "https://api-capital.backend-capital.com")
+            headers = {"X-CAP-API-KEY": data.api_key, "Content-Type": "application/json"}
+            body = {"identifier": ident, "password": data.password, "encryptedPassword": False}
+            r = requests.post(f"{base}/api/v1/session", headers=headers, json=body, timeout=8)
+            if not r.ok:
+                return False, f"HTTP {r.status_code}: {r.text[:200]}", None
+            cst = r.headers.get("CST")
+            token = r.headers.get("X-SECURITY-TOKEN")
+            payload = r.json() if r.content else {}
+            cid = str(payload.get("clientId") or "").strip() or None
+            if not cid and cst and token:
+                try:
+                    rs = requests.get(
+                        f"{base}/api/v1/session",
+                        headers={"CST": cst, "X-SECURITY-TOKEN": token},
+                        timeout=8,
+                    )
+                    if rs.ok:
+                        sd = rs.json() or {}
+                        cid = str(sd.get("clientId") or "").strip() or None
+                except Exception:
+                    pass
+            return True, "", cid
 
         try:
-            ok, err_msg, customer_id = await asyncio.wait_for(asyncio.to_thread(_validate_creds), timeout=25)
-        except asyncio.TimeoutError:
-            logger.warning("Capital.com validation timed out for %s with demo=%s", ident, data.demo)
+            ok, err_msg, customer_id = await asyncio.wait_for(asyncio.to_thread(_validate_creds), timeout=18)
+        except (asyncio.TimeoutError, Exception) as exc:
+            logger.warning("Capital.com validation failed for %s with demo=%s: %s", ident, data.demo, exc)
             return JSONResponse(status_code=400, content={
-                "error": "Credential validation timed out. Please try again.",
+                "error": "Could not verify Capital.com credentials. Please try again.",
             })
         if not ok:
             logger.warning("Capital.com auth failed for %s with demo=%s: %s", ident, data.demo, err_msg)
