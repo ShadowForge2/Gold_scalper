@@ -72,10 +72,9 @@ _LOCKED_MARKERS = (
 
 
 async def _reset_connection():
-    if not getattr(database, "is_connected", False):
-        return
     try:
-        await asyncio.wait_for(database.disconnect(), timeout=5)
+        if getattr(database, "is_connected", False):
+            await asyncio.wait_for(database.disconnect(), timeout=5)
     except Exception:
         pass
     try:
@@ -89,12 +88,27 @@ async def _serialized(coro_factory):
         async with _db_lock:
             try:
                 return await asyncio.wait_for(coro_factory(), timeout=DB_TIMEOUT)
+            except asyncio.TimeoutError:
+                try:
+                    asyncio.get_running_loop().create_task(_reset_connection())
+                except Exception:
+                    pass
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(0.2)
             except Exception as e:
                 msg = str(e).lower()
-                timed_out = isinstance(e, (asyncio.TimeoutError, TimeoutError)) or "timeout" in msg
+                timed_out = "timeout" in msg
                 if timed_out:
-                    await _reset_connection()
-                if attempt == 2 or (not timed_out and not any(m in msg for m in _LOCKED_MARKERS)):
+                    try:
+                        asyncio.get_running_loop().create_task(_reset_connection())
+                    except Exception:
+                        pass
+                    if attempt == 2:
+                        raise
+                    await asyncio.sleep(0.2)
+                    continue
+                if attempt == 2 or not any(m in msg for m in _LOCKED_MARKERS):
                     raise
                 await asyncio.sleep(0.2)
 

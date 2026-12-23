@@ -586,7 +586,13 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             c.shutdown()
             return ok, err_msg, cid
 
-        ok, err_msg, customer_id = await asyncio.to_thread(_validate_creds)
+        try:
+            ok, err_msg, customer_id = await asyncio.wait_for(asyncio.to_thread(_validate_creds), timeout=25)
+        except asyncio.TimeoutError:
+            logger.warning("Capital.com validation timed out for %s with demo=%s", ident, data.demo)
+            return JSONResponse(status_code=400, content={
+                "error": "Credential validation timed out. Please try again.",
+            })
         if not ok:
             logger.warning("Capital.com auth failed for %s with demo=%s: %s", ident, data.demo, err_msg)
             return JSONResponse(status_code=401, content={
