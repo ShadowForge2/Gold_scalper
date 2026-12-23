@@ -647,9 +647,16 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             })
 
         async def _save_account():
+            t0 = time.monotonic()
+            def _slow(stage, started):
+                elapsed = time.monotonic() - started
+                if elapsed >= 2:
+                    logger.warning("Account save slow stage %s for %s: %.2fs", stage, ident, elapsed)
+
             norm_ident = (ident or "").strip().lower()
             cid = (customer_id or "").strip() or None
 
+            t = time.monotonic()
             rows = await db_mod.fetch_all(
                 """SELECT device_id, identifier, api_key, password, demo, active,
                           account_id, client_id
@@ -659,6 +666,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                       OR (device_id = :did AND identifier = :id)""",
                 {"id": norm_ident, "cid": cid, "did": did},
             )
+            _slow("select", t)
             account_rows = [dict(r) for r in rows]
             current = next((r for r in account_rows
                             if str(r.get("device_id") or "") == did
@@ -678,18 +686,21 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             existing = current or (canonical if canonical and str(canonical.get("device_id")) == did else None)
             notice = None
 
+            t = time.monotonic()
             await db_mod.execute(
                 """INSERT INTO devices (device_id, first_seen)
                    VALUES (:did, :fs)
                    ON CONFLICT (device_id) DO NOTHING""",
                 {"did": did, "fs": datetime.utcnow().isoformat()},
             )
+            _slow("device", t)
             account_id = (
                 (canonical or {}).get("account_id")
                 or (current or {}).get("account_id")
                 or generate_account_id()
             )
             active = int((current or canonical or {}).get("active", 0) or 0)
+            t = time.monotonic()
             await db_mod.execute(
                 """INSERT INTO accounts (device_id, api_key, identifier, password, demo,
                                          active, account_id, client_id)
@@ -704,7 +715,9 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 {"did": did, "ak": data.api_key, "id": save_ident, "pw": data.password,
                  "dm": int(data.demo), "act": active, "aid": account_id, "cid": cid},
             )
+            _slow("upsert", t)
             if cid:
+                t = time.monotonic()
                 await db_mod.execute(
                     """UPDATE accounts SET api_key = :ak, password = :pw, demo = :dm,
                               client_id = :cid,
@@ -713,11 +726,15 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     {"ak": data.api_key, "pw": data.password, "dm": int(data.demo),
                      "cid": cid, "aid": account_id, "id": save_ident},
                 )
+                _slow("client_update", t)
             if merged and norm_ident != save_ident:
+                t = time.monotonic()
                 await db_mod.execute(
                     "DELETE FROM accounts WHERE device_id = :did AND identifier = :id",
                     {"did": did, "id": norm_ident},
                 )
+                _slow("delete_merged", t)
+            _slow("total", t0)
 
             _invalidate_device_cache(did)
             clear_auth_failures(save_ident)

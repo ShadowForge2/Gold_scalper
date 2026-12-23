@@ -60,7 +60,7 @@ database = Database(SQLITE_URL)
 # single hiccup can never propagate to callers.
 # ---------------------------------------------------------------------------
 _db_lock = asyncio.Lock()
-DB_TIMEOUT = float(os.getenv("DB_TIMEOUT_SECONDS", "10"))
+DB_TIMEOUT = float(os.getenv("DB_TIMEOUT_SECONDS", "6"))
 
 _LOCKED_MARKERS = (
     "already acquired",
@@ -111,9 +111,11 @@ async def _reset_connection():
 async def _serialized(coro_factory):
     last_exc = None
     for attempt in (1, 2):
+        acquired = False
         try:
-            async with _db_lock:
-                return await asyncio.wait_for(coro_factory(), timeout=DB_TIMEOUT)
+            await asyncio.wait_for(_db_lock.acquire(), timeout=DB_TIMEOUT)
+            acquired = True
+            return await asyncio.wait_for(coro_factory(), timeout=DB_TIMEOUT)
         except BaseException as e:
             last_exc = e
             msg = str(e).lower()
@@ -136,6 +138,9 @@ async def _serialized(coro_factory):
                     await _reset_connection()
                 except Exception:
                     pass
+        finally:
+            if acquired:
+                _db_lock.release()
         await asyncio.sleep(0.2)
     if last_exc:
         raise last_exc
