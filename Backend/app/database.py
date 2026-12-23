@@ -99,23 +99,26 @@ async def _reset_connection():
 
 
 async def _serialized(coro_factory):
-    for attempt in (1, 2):
-        try:
-            async with _db_lock:
-                return await asyncio.wait_for(
-                    coro_factory(), timeout=DB_TIMEOUT + 10
+    async def _run():
+        for attempt in (1, 2):
+            try:
+                async with _db_lock:
+                    return await asyncio.wait_for(coro_factory(), timeout=DB_TIMEOUT)
+            except Exception as e:
+                msg = str(e).lower()
+                retryable = (
+                    isinstance(e, (asyncio.TimeoutError, TimeoutError))
+                    or "timeout" in msg
+                    or any(m in msg for m in _LOCKED_MARKERS)
                 )
-        except Exception as e:
-            msg = str(e).lower()
-            retryable = (
-                isinstance(e, (asyncio.TimeoutError, TimeoutError))
-                or "timeout" in msg
-                or any(m in msg for m in _LOCKED_MARKERS)
-            )
-            if attempt == 2 or not retryable:
-                raise
-        await _reset_connection()
-        await asyncio.sleep(0.2)
+                if attempt == 2 or not retryable:
+                    raise
+            try:
+                await _reset_connection()
+            except Exception:
+                pass
+            await asyncio.sleep(0.2)
+    return await asyncio.wait_for(_run(), timeout=DB_TIMEOUT * 2 + 5)
 
 
 async def execute(sql, values=None):

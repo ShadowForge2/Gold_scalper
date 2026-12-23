@@ -693,46 +693,31 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return existing, merged, notice, save_ident
 
         try:
-            existing, merged, notice, ident = await asyncio.wait_for(_save_account(), timeout=25)
+            existing, merged, notice, ident = await asyncio.wait_for(_save_account(), timeout=20)
         except Exception as exc:
             logger.warning("Account save failed for %s after validation: %s", ident, exc)
             return JSONResponse(status_code=503, content={
                 "error": "Credentials verified, but account could not be saved right now. Please try again.",
             })
-        # auto-start if previously active (non-blocking so save responds fast)
-        for acct in dev.get("accounts", []):
-            if acct["identifier"].strip().lower() == ident and acct.get("active") and bot_pool and not bot_pool.is_running(ident):
-                async def _auto_start_prev(a=acct):
-                    try:
-                        bot_pool.add_log(ident, "Account was previously active - auto-starting...", "INFO")
-                        await asyncio.to_thread(
-                            bot_pool.start,
-                            identifier=ident, api_key=a.get("api_key", data.api_key),
-                            password=a.get("password", data.password), demo=bool(a.get("demo", data.demo)),
-                            skip_validation=True,
-                        )
-                        await set_account_active(ident, True)
-                        if not bool(a.get("demo", data.demo)):
-                            def _auto_balance():
-                                tc = CapitalClient()
-                                tc._timeout = 10
-                                if tc.initialize(api_key=data.api_key, identifier=ident, password=data.password, demo=False):
-                                    bi = tc.get_account_info()
-                                    tc.shutdown()
-                                    return bi.get("balance", 0.0) if bi else 0.0
-                                tc.shutdown()
-                                return 0.0
-                            bal = await asyncio.to_thread(_auto_balance)
-                            await start_trial(ident, bal)
-                    except Exception as e:
-                        logger.warning("Auto-start previous account failed for %s: %s", ident, e)
-                _fire_async(_auto_start_prev())
-                break
-        acct_now = next((a for a in (dev.get("accounts") or []) if str(a.get("identifier", "")).strip().lower() == ident), None)
+
+        should_auto_start = bool(existing and existing.get("active") and bot_pool and not bot_pool.is_running(ident))
+        if should_auto_start:
+            async def _auto_start_prev():
+                try:
+                    bot_pool.add_log(ident, "Account was previously active - auto-starting...", "INFO")
+                    await asyncio.to_thread(
+                        bot_pool.start,
+                        identifier=ident, api_key=data.api_key,
+                        password=data.password, demo=bool(data.demo),
+                        skip_validation=True,
+                    )
+                    await set_account_active(ident, True)
+                except Exception as e:
+                    logger.warning("Auto-start previous account failed for %s: %s", ident, e)
+            _fire_async(_auto_start_prev())
         return {
             "success": True,
-            "accounts": [sanitize_account(a) for a in (dev.get("accounts") or [])],
-            "auto_started": bool(acct_now and acct_now.get("active") and bot_pool and not bot_pool.is_running(ident)),
+            "auto_started": should_auto_start,
             "already_running": bool(bot_pool and bot_pool.is_running(ident)),
             "merged": merged,
             "canonical_identifier": ident if merged else None,
