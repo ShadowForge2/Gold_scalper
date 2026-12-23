@@ -177,13 +177,24 @@ async def add_account(device_id: str, api_key: str, identifier: str, password: s
         "SELECT * FROM accounts WHERE device_id = :did AND identifier = :id LIMIT 1",
         {"did": device_id, "id": ident},
     )
-    source = same_row or await db_mod.fetch_one(
-        """SELECT * FROM accounts
-           WHERE identifier = :id OR (:cid IS NOT NULL AND client_id = :cid)
-           ORDER BY CASE WHEN identifier = :id THEN 0 ELSE 1 END, active DESC
-           LIMIT 1""",
-        {"id": ident, "cid": cid},
-    )
+    if same_row is not None:
+        source = same_row
+    elif cid:
+        source = await db_mod.fetch_one(
+            """SELECT * FROM accounts
+               WHERE identifier = :id OR client_id = :cid
+               ORDER BY CASE WHEN identifier = :id THEN 0 ELSE 1 END, active DESC
+               LIMIT 1""",
+            {"id": ident, "cid": cid},
+        )
+    else:
+        source = await db_mod.fetch_one(
+            """SELECT * FROM accounts
+               WHERE identifier = :id
+               ORDER BY active DESC
+               LIMIT 1""",
+            {"id": ident},
+        )
 
     account_id = (source.get("account_id") if source else None) or None
     cid = cid or ((source.get("client_id") if source else None) or None)
