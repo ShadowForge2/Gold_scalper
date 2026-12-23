@@ -588,7 +588,23 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             body = {"identifier": ident, "password": data.password, "encryptedPassword": False}
             r = requests.post(f"{base}/api/v1/session", headers=headers, json=body, timeout=8)
             if not r.ok:
-                return False, f"HTTP {r.status_code}: {r.text[:200]}", None
+                msg = ""
+                code = ""
+                try:
+                    payload = r.json() if r.content else {}
+                    code = str(payload.get("errorCode") or "").strip().lower()
+                    msg = str(payload.get("error") or payload.get("message") or "").strip()
+                except Exception:
+                    msg = (r.text or "").strip()[:200]
+                if code in {"error.invalid.api.key", "error.invalid.details", "error.null.api.key"}:
+                    return False, INVALID_CREDENTIALS_MESSAGE, None
+                if code == "error.security.api-key-disabled":
+                    return False, "Capital.com API key is disabled. Enable it in Capital.com settings and try again.", None
+                if code == "error.security.api-key-invalid":
+                    return False, INVALID_CREDENTIALS_MESSAGE, None
+                if r.status_code in (401, 403):
+                    return False, INVALID_CREDENTIALS_MESSAGE, None
+                return False, f"Capital.com could not validate these credentials right now. Please try again. ({r.status_code})", None
             cst = r.headers.get("CST")
             token = r.headers.get("X-SECURITY-TOKEN")
             payload = r.json() if r.content else {}
@@ -609,15 +625,21 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
 
         try:
             ok, err_msg, customer_id = await asyncio.wait_for(asyncio.to_thread(_validate_creds), timeout=18)
-        except (asyncio.TimeoutError, Exception) as exc:
+        except asyncio.TimeoutError:
+            logger.warning("Capital.com validation timed out for %s with demo=%s", ident, data.demo)
+            return JSONResponse(status_code=400, content={
+                "error": "Capital.com did not respond in time. Please try again.",
+            })
+        except Exception as exc:
             logger.warning("Capital.com validation failed for %s with demo=%s: %s", ident, data.demo, exc)
             return JSONResponse(status_code=400, content={
                 "error": "Could not verify Capital.com credentials. Please try again.",
             })
         if not ok:
             logger.warning("Capital.com auth failed for %s with demo=%s: %s", ident, data.demo, err_msg)
-            return JSONResponse(status_code=401, content={
-                "error": INVALID_CREDENTIALS_MESSAGE,
+            status = 401 if err_msg == INVALID_CREDENTIALS_MESSAGE or "Invalid credentials" in err_msg or "API key is disabled" in err_msg else 400
+            return JSONResponse(status_code=status, content={
+                "error": err_msg or INVALID_CREDENTIALS_MESSAGE,
                 "action_required": "check_credentials",
             })
 
