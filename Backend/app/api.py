@@ -654,7 +654,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     logger.warning("Account save slow stage %s for %s: %.2fs", stage, ident, elapsed)
 
             norm_ident = (ident or "").strip().lower()
-            cid = (customer_id or "").strip() or None
+            cid = (customer_id or "").strip()
 
             t = time.monotonic()
             rows = await db_mod.fetch_all(
@@ -662,7 +662,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                           account_id, client_id
                    FROM accounts
                    WHERE identifier = :id
-                      OR (:cid IS NOT NULL AND client_id = :cid)
+                      OR (:cid <> '' AND client_id = :cid)
                       OR (device_id = :did AND identifier = :id)""",
                 {"id": norm_ident, "cid": cid, "did": did},
             )
@@ -704,7 +704,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             await db_mod.execute(
                 """INSERT INTO accounts (device_id, api_key, identifier, password, demo,
                                          active, account_id, client_id)
-                   VALUES (:did, :ak, :id, :pw, :dm, :act, :aid, :cid)
+                   VALUES (:did, :ak, :id, :pw, :dm, :act, :aid, NULLIF(:cid, ''))
                    ON CONFLICT (device_id, identifier)
                    DO UPDATE SET api_key = EXCLUDED.api_key,
                                  password = EXCLUDED.password,
@@ -740,7 +740,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             clear_auth_failures(save_ident)
             clear_auth_failures(norm_ident)
             try:
-                await identity.migrate_key(norm_ident, cid)
+                await identity.migrate_key(norm_ident, cid or None)
             except Exception:
                 pass
             identity.invalidate(norm_ident)
