@@ -760,9 +760,13 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
 
         try:
             existing, merged, notice, ident = await asyncio.wait_for(_save_account(), timeout=35)
-        except Exception:
+        except Exception as exc:
             logger.exception("Account save failed for %s after validation", ident)
-            return JSONResponse(status_code=503, content={
+            dbg = f"{type(exc).__name__}: {exc}"[:200]
+            for secret in (data.api_key, data.password, ident):
+                if secret:
+                    dbg = dbg.replace(secret, "[REDACTED]")
+            return JSONResponse(status_code=503, headers={"X-Debug-Save-Error": dbg}, content={
                 "error": "Credentials verified, but account could not be saved right now. Please try again.",
             })
 
