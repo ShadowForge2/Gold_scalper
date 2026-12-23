@@ -75,6 +75,7 @@ def _make_database(url: str):
     kwargs = {"statement_cache_size": 0}
     if url.startswith("postgres"):
         kwargs["command_timeout"] = DB_TIMEOUT
+        kwargs["min_size"] = 1
         kwargs["max_size"] = 5
     return Database(url, **kwargs)
 
