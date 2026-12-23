@@ -28,6 +28,7 @@ from app.subscription import (
     add_account, remove_account, restore_device_by_capital_id,
     set_account_active, get_active_accounts, get_account_by_identifier,
     get_account_by_client_id, update_credentials_by_client_id, delete_device_account,
+    generate_account_id, _invalidate_device_cache,
     start_trial, get_subscription,
     can_start_live, initialize_payment, verify_payment,
     verify_paystack_webhook, process_paystack_webhook,
@@ -35,6 +36,7 @@ from app.subscription import (
     mark_notification_read, mark_all_notifications_read,
     create_notification,
 )
+from app import database as db_mod
 from app.capital_client import CapitalClient
 from app import email_service
 from app import funding
@@ -645,46 +647,93 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             })
 
         async def _save_account():
-            dev = await get_device(did)
-            existing = None
-            if dev:
-                existing = next((a for a in dev.get("accounts", [])
-                                 if a["identifier"].strip().lower() == ident), None)
+            norm_ident = (ident or "").strip().lower()
+            cid = (customer_id or "").strip() or None
 
-            canonical = await get_account_by_client_id(customer_id) if customer_id else None
-            canonical_ident = str(canonical.get("identifier") or "").strip().lower() if canonical else ident
-            merged = bool(canonical_ident and canonical_ident != ident)
+            rows = await db_mod.fetch_all(
+                """SELECT device_id, identifier, api_key, password, demo, active,
+                          account_id, client_id
+                   FROM accounts
+                   WHERE identifier = :id
+                      OR (:cid IS NOT NULL AND client_id = :cid)
+                      OR (device_id = :did AND identifier = :id)""",
+                {"id": norm_ident, "cid": cid, "did": did},
+            )
+            account_rows = [dict(r) for r in rows]
+            current = next((r for r in account_rows
+                            if str(r.get("device_id") or "") == did
+                            and str(r.get("identifier") or "").strip().lower() == norm_ident), None)
+            canonical = None
+            if cid:
+                canonical = next((r for r in account_rows
+                                  if str(r.get("client_id") or "").strip() == cid
+                                  and "detached:" not in str(r.get("device_id") or "")), None)
+                if canonical is None:
+                    canonical = next((r for r in account_rows
+                                      if str(r.get("client_id") or "").strip() == cid), None)
+            canonical_ident = (str(canonical.get("identifier") or "").strip().lower()
+                               if canonical else norm_ident)
+            merged = bool(canonical_ident and canonical_ident != norm_ident)
+            save_ident = canonical_ident if merged else norm_ident
+            existing = current or (canonical if canonical and str(canonical.get("device_id")) == did else None)
             notice = None
-            save_ident = ident
+
+            await db_mod.execute(
+                """INSERT INTO devices (device_id, first_seen)
+                   VALUES (:did, :fs)
+                   ON CONFLICT (device_id) DO NOTHING""",
+                {"did": did, "fs": datetime.utcnow().isoformat()},
+            )
+            account_id = (
+                (canonical or {}).get("account_id")
+                or (current or {}).get("account_id")
+                or generate_account_id()
+            )
+            active = int((current or canonical or {}).get("active", 0) or 0)
+            await db_mod.execute(
+                """INSERT INTO accounts (device_id, api_key, identifier, password, demo,
+                                         active, account_id, client_id)
+                   VALUES (:did, :ak, :id, :pw, :dm, :act, :aid, :cid)
+                   ON CONFLICT (device_id, identifier)
+                   DO UPDATE SET api_key = EXCLUDED.api_key,
+                                 password = EXCLUDED.password,
+                                 demo = EXCLUDED.demo,
+                                 active = CASE WHEN accounts.active = 1 THEN 1 ELSE EXCLUDED.active END,
+                                 account_id = COALESCE(accounts.account_id, EXCLUDED.account_id),
+                                 client_id = COALESCE(EXCLUDED.client_id, accounts.client_id)""",
+                {"did": did, "ak": data.api_key, "id": save_ident, "pw": data.password,
+                 "dm": int(data.demo), "act": active, "aid": account_id, "cid": cid},
+            )
+            if cid:
+                await db_mod.execute(
+                    """UPDATE accounts SET api_key = :ak, password = :pw, demo = :dm,
+                              client_id = :cid,
+                              account_id = COALESCE(account_id, :aid)
+                       WHERE client_id = :cid OR identifier = :id""",
+                    {"ak": data.api_key, "pw": data.password, "dm": int(data.demo),
+                     "cid": cid, "aid": account_id, "id": save_ident},
+                )
+            if merged and norm_ident != save_ident:
+                await db_mod.execute(
+                    "DELETE FROM accounts WHERE device_id = :did AND identifier = :id",
+                    {"did": did, "id": norm_ident},
+                )
+
+            _invalidate_device_cache(did)
+            clear_auth_failures(save_ident)
+            clear_auth_failures(norm_ident)
+            try:
+                await identity.migrate_key(norm_ident, cid)
+            except Exception:
+                pass
+            identity.invalidate(norm_ident)
+            if cid:
+                identity.invalidate(cid)
             if merged:
-                await delete_device_account(did, ident)
-                await restore_device_by_capital_id(canonical_ident, did, client_id=customer_id)
-                await add_account(did, data.api_key, canonical_ident, data.password, data.demo,
-                                  client_id=customer_id)
-                await update_credentials_by_client_id(customer_id, data.api_key,
-                                                      data.password, data.demo)
-                try:
-                    await set_account_active(canonical_ident, True)
-                except Exception:
-                    pass
-                clear_auth_failures(canonical_ident)
-                clear_auth_failures(ident)
-                try:
-                    await identity.migrate_key(ident, customer_id)
-                except Exception:
-                    pass
-                identity.invalidate(ident)
-                identity.invalidate(customer_id)
                 notice = (
-                    f"An account already exists with the email {canonical_ident}. "
+                    f"An account already exists with the email {save_ident}. "
                     "Logging in with your updated API key and password."
                 )
-                save_ident = canonical_ident
-            else:
-                clear_auth_failures(ident)
-                await restore_device_by_capital_id(ident, did, client_id=customer_id)
-                await add_account(did, data.api_key, ident, data.password, data.demo,
-                                  client_id=customer_id)
             if bot_pool and existing:
                 prev_type = "demo" if existing.get("demo", True) else "live"
                 new_type = "demo" if data.demo else "live"
@@ -693,9 +742,10 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return existing, merged, notice, save_ident
 
         try:
-            existing, merged, notice, ident = await asyncio.wait_for(_save_account(), timeout=20)
+            existing, merged, notice, ident = await asyncio.wait_for(_save_account(), timeout=35)
         except Exception as exc:
-            logger.warning("Account save failed for %s after validation: %s", ident, exc)
+            logger.warning("Account save failed for %s after validation: %s %s",
+                           ident, type(exc).__name__, exc)
             return JSONResponse(status_code=503, content={
                 "error": "Credentials verified, but account could not be saved right now. Please try again.",
             })

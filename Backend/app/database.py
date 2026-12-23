@@ -129,10 +129,13 @@ async def _serialized(coro_factory):
                 raise
             if attempt == 2 or not retryable:
                 raise
-        try:
-            await _reset_connection()
-        except Exception:
-            pass
+            needs_reset = ("databasebackend is not running" in msg
+                           or "is not connected" in msg)
+            if needs_reset:
+                try:
+                    await _reset_connection()
+                except Exception:
+                    pass
         await asyncio.sleep(0.2)
     if last_exc:
         raise last_exc
