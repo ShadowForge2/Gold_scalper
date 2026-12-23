@@ -646,7 +646,9 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 "action_required": "check_credentials",
             })
 
+        save_stage = "before_save"
         async def _save_account():
+            nonlocal save_stage
             t0 = time.monotonic()
             def _slow(stage, started):
                 elapsed = time.monotonic() - started
@@ -656,6 +658,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             norm_ident = (ident or "").strip().lower()
             cid = (customer_id or "").strip()
 
+            save_stage = "select"
             t = time.monotonic()
             rows = await db_mod.fetch_all(
                 """SELECT device_id, identifier, api_key, password, demo, active,
@@ -686,6 +689,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             existing = current or (canonical if canonical and str(canonical.get("device_id")) == did else None)
             notice = None
 
+            save_stage = "device"
             t = time.monotonic()
             await db_mod.execute(
                 """INSERT INTO devices (device_id, first_seen)
@@ -700,6 +704,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 or generate_account_id()
             )
             active = int((current or canonical or {}).get("active", 0) or 0)
+            save_stage = "upsert"
             t = time.monotonic()
             await db_mod.execute(
                 """INSERT INTO accounts (device_id, api_key, identifier, password, demo,
@@ -717,6 +722,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             )
             _slow("upsert", t)
             if cid:
+                save_stage = "client_update"
                 t = time.monotonic()
                 await db_mod.execute(
                     """UPDATE accounts SET api_key = :ak, password = :pw, demo = :dm,
@@ -762,7 +768,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             existing, merged, notice, ident = await asyncio.wait_for(_save_account(), timeout=35)
         except Exception as exc:
             logger.exception("Account save failed for %s after validation", ident)
-            dbg = f"{type(exc).__name__}: {exc}"[:200]
+            dbg = f"{save_stage} {type(exc).__name__}: {exc}"[:200]
             for secret in (data.api_key, data.password, ident):
                 if secret:
                     dbg = dbg.replace(secret, "[REDACTED]")
