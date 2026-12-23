@@ -200,6 +200,18 @@ def _fire_async(coro):
 def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> FastAPI:
     app = FastAPI(title="Gold Scalper", version="2.0.0")
 
+    @app.exception_handler(Exception)
+    async def _unhandled_exception(request: Request, exc: Exception):
+        if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+            logger.warning("Request timeout on %s: %s", request.url.path, type(exc).__name__)
+            return JSONResponse(status_code=503, content={
+                "error": "Service temporarily busy. Please try again.",
+            })
+        logger.exception("Unhandled error on %s", request.url.path)
+        return JSONResponse(status_code=503, content={
+            "error": "Service temporarily unavailable. Please try again.",
+        })
+
     origins = [
         "http://localhost:8080", "http://127.0.0.1:8080",
         "http://localhost:8081", "http://127.0.0.1:8081",

@@ -108,11 +108,17 @@ async def _reset_connection():
         # keep previous database object; caller may retry
 
 
+def _uses_pg() -> bool:
+    return str(getattr(database, "url", "")).startswith("postgres")
+
+
 async def _serialized(coro_factory):
     last_exc = None
     for attempt in (1, 2):
         acquired = False
         try:
+            if _uses_pg():
+                return await asyncio.wait_for(coro_factory(), timeout=DB_TIMEOUT)
             await asyncio.wait_for(_db_lock.acquire(), timeout=DB_TIMEOUT)
             acquired = True
             return await asyncio.wait_for(coro_factory(), timeout=DB_TIMEOUT)
