@@ -60,7 +60,7 @@ database = Database(SQLITE_URL)
 # single hiccup can never propagate to callers.
 # ---------------------------------------------------------------------------
 _db_lock = asyncio.Lock()
-DB_TIMEOUT = float(os.getenv("DB_TIMEOUT_SECONDS", "20"))
+DB_TIMEOUT = float(os.getenv("DB_TIMEOUT_SECONDS", "10"))
 
 _LOCKED_MARKERS = (
     "already acquired",
@@ -71,46 +71,50 @@ _LOCKED_MARKERS = (
 )
 
 
+def _make_database(url: str):
+    kwargs = {"statement_cache_size": 0}
+    if url.startswith("postgres"):
+        kwargs["command_timeout"] = DB_TIMEOUT
+        kwargs["max_size"] = 5
+    return Database(url, **kwargs)
+
+
 async def _reset_connection():
+    global database
     try:
-        if getattr(database, "is_connected", False):
-            await asyncio.wait_for(database.disconnect(), timeout=5)
+        old = database
+        if getattr(old, "is_connected", False):
+            await asyncio.wait_for(old.disconnect(), timeout=5)
     except Exception:
         pass
+    if not _env_url:
+        return
     try:
-        await asyncio.wait_for(database.connect(), timeout=10)
+        fresh = _make_database(_env_url)
+        await asyncio.wait_for(fresh.connect(), timeout=10)
+        database = fresh
     except Exception:
         pass
 
 
 async def _serialized(coro_factory):
     for attempt in (1, 2):
-        async with _db_lock:
-            try:
-                return await asyncio.wait_for(coro_factory(), timeout=DB_TIMEOUT)
-            except asyncio.TimeoutError:
-                try:
-                    asyncio.get_running_loop().create_task(_reset_connection())
-                except Exception:
-                    pass
-                if attempt == 2:
-                    raise
-                await asyncio.sleep(0.2)
-            except Exception as e:
-                msg = str(e).lower()
-                timed_out = "timeout" in msg
-                if timed_out:
-                    try:
-                        asyncio.get_running_loop().create_task(_reset_connection())
-                    except Exception:
-                        pass
-                    if attempt == 2:
-                        raise
-                    await asyncio.sleep(0.2)
-                    continue
-                if attempt == 2 or not any(m in msg for m in _LOCKED_MARKERS):
-                    raise
-                await asyncio.sleep(0.2)
+        try:
+            async with _db_lock:
+                return await asyncio.wait_for(
+                    coro_factory(), timeout=DB_TIMEOUT + 10
+                )
+        except Exception as e:
+            msg = str(e).lower()
+            retryable = (
+                isinstance(e, (asyncio.TimeoutError, TimeoutError))
+                or "timeout" in msg
+                or any(m in msg for m in _LOCKED_MARKERS)
+            )
+            if attempt == 2 or not retryable:
+                raise
+        await _reset_connection()
+        await asyncio.sleep(0.2)
 
 
 async def execute(sql, values=None):
@@ -340,7 +344,7 @@ async def _try_pg() -> bool:
     last_error = ""
     for url in _pg_url_candidates(_env_url):
         for attempt in range(1, 3):
-            test_db = Database(url, min_size=1, max_size=1, statement_cache_size=0)
+            test_db = _make_database(url)
             try:
                 await asyncio.wait_for(test_db.connect(), timeout=15)
                 await asyncio.wait_for(test_db.execute("SELECT 1"), timeout=15)
@@ -385,7 +389,7 @@ async def init_db():
             raise RuntimeError(LAST_DB_ERROR or "DATABASE_URL is configured but PostgreSQL connection failed")
         if ok:
             try:
-                db = Database(_env_url, statement_cache_size=0)
+                db = _make_database(_env_url)
                 await asyncio.wait_for(db.connect(), timeout=15)
                 for sql in ALL_TABLES_PG:
                     await db.execute(sql)

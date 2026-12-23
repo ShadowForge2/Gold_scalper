@@ -307,7 +307,9 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 db_type = "postgresql" if "postgres" in url else "sqlite"
                 from urllib.parse import urlsplit
                 db_host = urlsplit(url).hostname or ""
-                db_accounts = await _db_mod.fetch_val("SELECT COUNT(*) FROM accounts")
+                db_accounts = await asyncio.wait_for(
+                    _db_mod.fetch_val("SELECT COUNT(*) FROM accounts"), timeout=8
+                )
             except Exception:
                 db_type = "unknown"
         db_error = "" if db_connected else getattr(_db_mod, "LAST_DB_ERROR", "")
@@ -316,7 +318,9 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if failover is not None:
             primary_alive = True
             try:
-                primary_alive = await failover.check_primary_alive()
+                primary_alive = await asyncio.wait_for(
+                    failover.check_primary_alive(), timeout=5
+                )
             except Exception:
                 pass
             failover_info = {**failover.status(), "primary_alive": primary_alive}

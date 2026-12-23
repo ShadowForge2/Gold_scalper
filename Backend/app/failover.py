@@ -97,14 +97,16 @@ def _to_positional(sql, values):
     """Convert SQLAlchemy-style :name bind params to asyncpg $1..$n."""
     if not values:
         return sql, []
-    keys = []
+    indices = {}
 
     def _repl(m):
-        keys.append(m.group(1))
-        return f"${len(keys)}"
+        name = m.group(1)
+        if name not in indices:
+            indices[name] = len(indices) + 1
+        return f"${indices[name]}"
 
     sql = _NAMED_PARAM.sub(_repl, sql)
-    args = [values[k] for k in keys]
+    args = [values[k] for k in indices]
     return sql, args
 
 
@@ -206,7 +208,8 @@ class FailoverManager:
                 import asyncpg
                 self._pool = await asyncio.wait_for(
                     asyncpg.create_pool(
-                        pg_url, min_size=1, max_size=2, command_timeout=OP_TIMEOUT
+                        pg_url, min_size=1, max_size=2,
+                        command_timeout=OP_TIMEOUT, statement_cache_size=0,
                     ),
                     timeout=OP_TIMEOUT,
                 )
