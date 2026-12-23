@@ -364,19 +364,33 @@ async def restore_device_by_capital_id(identifier: str, new_device_id: str,
     if not ident:
         return None
 
-    source = await db_mod.fetch_one(
-        """SELECT device_id, api_key, identifier, password, demo, active, account_id, client_id
-           FROM accounts
-           WHERE identifier = :id OR (:cid IS NOT NULL AND client_id = :cid)
-            ORDER BY CASE WHEN identifier = :id THEN 0 ELSE 1 END,
-                     CASE WHEN device_id = :ndid THEN 0 ELSE 1 END,
-                    active DESC,
-                    (account_id IS NOT NULL) DESC,
-                    account_id DESC,
-                     identifier DESC
-            LIMIT 1""",
-        {"id": ident, "cid": cid, "ndid": new_device_id},
-    )
+    if cid:
+        source = await db_mod.fetch_one(
+            """SELECT device_id, api_key, identifier, password, demo, active, account_id, client_id
+               FROM accounts
+               WHERE identifier = :id OR client_id = :cid
+                ORDER BY CASE WHEN identifier = :id THEN 0 ELSE 1 END,
+                         CASE WHEN device_id = :ndid THEN 0 ELSE 1 END,
+                        active DESC,
+                        (account_id IS NOT NULL) DESC,
+                        account_id DESC,
+                         identifier DESC
+                LIMIT 1""",
+            {"id": ident, "cid": cid, "ndid": new_device_id},
+        )
+    else:
+        source = await db_mod.fetch_one(
+            """SELECT device_id, api_key, identifier, password, demo, active, account_id, client_id
+               FROM accounts
+               WHERE identifier = :id
+                ORDER BY CASE WHEN device_id = :ndid THEN 0 ELSE 1 END,
+                        active DESC,
+                        (account_id IS NOT NULL) DESC,
+                        account_id DESC,
+                         identifier DESC
+                LIMIT 1""",
+            {"id": ident, "ndid": new_device_id},
+        )
     if source is None:
         return None
 
