@@ -1234,10 +1234,13 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     params["since"] = since
                 sql += " ORDER BY closed_at DESC LIMIT 1000"
                 rows = await db_mod.fetch_all(sql, params)
-                by_key = {str(t.get('ticket')) + '|' + str(t.get('closed_at')): t for t in closed}
+                def _closed_ts(item):
+                    return str(item.get("closed_at") or item.get("exit_time") or "")
+
+                by_key = {str(t.get('ticket')) + '|' + _closed_ts(t): t for t in closed}
                 for r in rows or []:
                     d = dict(r)
-                    key = str(d.get('ticket')) + '|' + str(d.get('closed_at'))
+                    key = str(d.get('ticket')) + '|' + _closed_ts(d)
                     if key not in by_key:
                         d.setdefault('type', d.get('direction'))
                         by_key[key] = d
@@ -1250,9 +1253,9 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     if str(t.get("closed_at") or t.get("exit_time") or "") > since
                 ]
             for t in closed:
-                closed_at = t.get("closed_at", "")
+                closed_at = t.get("closed_at") or t.get("exit_time") or ""
                 trades.append({
-                    "entry_time": t.get("entry_time", ""),
+                    "entry_time": t.get("entry_time") or t.get("opened_at") or "",
                     "direction": t.get("type", "BUY"),
                     "lot": t.get("volume", 0),
                     "entry_price": t.get("entry_price", 0),
@@ -1360,15 +1363,29 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return {"trades": 0}
         acct = _pick_account(dev)
         ident = str((acct or {}).get("identifier") or "")
-        state = bot_pool.get_state(ident)
-        if not state or not state.get("bot"):
-            return {"trades": 0}
-        bot_data = state["bot"]
+        state = bot_pool.get_state(ident) or {}
+        bot_data = state.get("bot") or {}
         account = state.get("account") or {}
         balance = account.get("balance", 0) or 0
         starting = bot_data.get("starting_balance", 0) or 0
 
         closed = bot_data.get("closed_trades", []) or []
+        if not closed:
+            try:
+                rows = await db_mod.fetch_all(
+                    """SELECT ticket,symbol,direction,volume,entry_price,exit_price,profit,swap,opened_at,closed_at,exit_reason,score,balance
+                       FROM trade_history WHERE identifier = :id ORDER BY closed_at ASC LIMIT 5000""",
+                    {"id": ident},
+                )
+                closed = [dict(r) for r in (rows or [])]
+            except Exception:
+                closed = []
+            if closed:
+                starting = float(closed[0].get("balance", 0) or 0) - float(closed[0].get("profit", 0) or 0)
+                if not balance:
+                    balance = float(closed[-1].get("balance", 0) or 0) or starting
+        if not closed:
+            return {"trades": 0}
         wins = sum(1 for t in closed if (t.get("profit") or 0) > 0)
         losses = sum(1 for t in closed if (t.get("profit") or 0) <= 0)
         total = wins + losses
