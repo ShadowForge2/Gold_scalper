@@ -588,6 +588,16 @@ class PullPrevH1Scalper:
         self._log(f"confirmed {self._pos:+d} @ {fill_price:.2f} "
                   f"regime={self._entry_regime}")
 
+    def adopt_early_entry(self, fill_price: float, direction: str, regime: str = "pessimistic") -> None:
+        self._pos = 1 if str(direction).upper() == "BUY" else -1
+        self._entry = float(fill_price)
+        self._run_ext = float(fill_price)
+        self._hold = 0
+        self._atr_entry = self._atr
+        self._entry_regime = str(regime or "pessimistic")
+        self._pending = None
+        self._log(f"adopted CLID early {self._pos:+d} @ {fill_price:.2f} regime={self._entry_regime}")
+
     def cancel_entry(self) -> None:
         if self._pending is not None and self._pending.get("type") == "enter":
             self._pending = None

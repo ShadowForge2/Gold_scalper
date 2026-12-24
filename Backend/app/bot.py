@@ -3,7 +3,7 @@ import json
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, List
 
 import numpy as np
@@ -33,6 +33,13 @@ try:
 except Exception:
     pull_auto_tune = None
     _HAS_AUTO_TUNE = False
+
+try:
+    from app.clid_interpreter import CandleLanguageInterpreter
+    _HAS_CLID = True
+except Exception:
+    CandleLanguageInterpreter = None
+    _HAS_CLID = False
 
 try:
     from app.pair_scanner import PairScanner
@@ -72,6 +79,14 @@ class Bot:
         self._symbol_pos_missing_since: Dict[str, float] = {}  # first tick a pull position vanished from the snapshot
         self._last_pull_warn_ts: float = 0.0  # throttle for pull history warnings
         self._symbol_engine_failures: Dict[str, int] = {}  # consecutive pull engine failures per symbol
+        self._clid_interpreters: Dict[str, object] = {}
+        self._clid_readings: Dict[str, Dict] = {}
+        self._clid_last_log: Dict[str, str] = {}
+        self._last_clid_warn_ts: float = 0.0
+        self._symbol_clid_hold_start: Dict[str, str] = {}
+        self._symbol_clid_entry_bar: Dict[str, str] = {}
+        self._symbol_clid_early_last_bar: Dict[str, str] = {}
+        self._clid_overseer_decisions: Dict[str, Dict] = {}
         # Whole-board scanner: the active tradeable universe is the scanner's
         # top-K momentum leaders (no fixed symbol configuration — scan and see).
         self.scanner: Optional[object] = (
@@ -1029,6 +1044,256 @@ class Bot:
             self.logger.debug(f"[NEWS] M5 feed failed: {e}")
 
 
+    def _clid_observe(self, sym: str, data) -> None:
+        if not (getattr(cfg, "CLID_ENABLED", False) and _HAS_CLID):
+            return
+        try:
+            interp = self._clid_interpreters.get(sym)
+            if interp is None:
+                interp = CandleLanguageInterpreter()
+                self._clid_interpreters[sym] = interp
+            interp.set_history(data, timeframe_minutes=1)
+            now = datetime.utcnow()
+            base_min = int(getattr(cfg, "CLID_BASE_MINUTES", 5))
+            current_bar = (
+                now.replace(second=0, microsecond=0)
+                - timedelta(minutes=now.minute % base_min + base_min)
+            ).strftime("%Y-%m-%d %H:%M")
+            last = self._clid_readings.get(sym, {}).get("last_bar")
+            if last == current_bar:
+                return
+            reading = interp.interpret(
+                sym,
+                as_of=now,
+                base_minutes=base_min,
+                context_minutes=int(getattr(cfg, "CLID_CONTEXT_MINUTES", 60)),
+            )
+            if reading is None:
+                return
+            self._clid_readings[sym] = reading.to_dict()
+            if getattr(cfg, "CLID_LOG_ENABLED", False):
+                key = (
+                    f"{reading.last_bar}|{reading.primary_hypothesis.get('id')}"
+                    f"|{reading.confidence}"
+                )
+                if self._clid_last_log.get(sym) != key:
+                    self._clid_last_log[sym] = key
+                    self.logger.info(reading.to_log_line())
+        except Exception as e:
+            if time.time() - self._last_clid_warn_ts > 600:
+                self._last_clid_warn_ts = time.time()
+                self.logger.warning(f"[{sym}] CLID interpreter failed: {e}")
+
+    def _clid_factor(self, rd: Dict, name: str, d: int) -> float:
+        if not rd:
+            return 0.0
+        return float(rd.get("factors", {}).get(name, {}).get("value", 0.0)) * d
+
+    def _clid_overseer(self, sym: str, direction, mode: str = "entry") -> Dict:
+        enabled = (
+            getattr(cfg, "CLID_OVERSEER_ENABLED", False)
+            and getattr(cfg, "CLID_ENABLED", False)
+            and _HAS_CLID
+        )
+        if not enabled:
+            return {"approved": True, "verdict": "BYPASS", "reason": "overseer_disabled", "reading": None}
+        rd = self._clid_readings.get(sym)
+        fail_open = bool(getattr(cfg, "CLID_OVERSEER_FAIL_OPEN", False))
+        if not rd:
+            return {
+                "approved": fail_open,
+                "verdict": "FAIL_OPEN" if fail_open else "NO_READING",
+                "reason": "no_clid_reading",
+                "reading": None,
+            }
+        base_min = int(getattr(cfg, "CLID_BASE_MINUTES", 5))
+        try:
+            bar_ts = datetime.strptime(rd.get("last_bar", ""), "%Y-%m-%d %H:%M")
+            now = datetime.utcnow()
+            completed = now.replace(second=0, microsecond=0) - timedelta(
+                minutes=now.minute % base_min + base_min
+            )
+            age_bars = (completed - bar_ts).total_seconds() / (base_min * 60)
+            if age_bars > 2:
+                return {
+                    "approved": fail_open,
+                    "verdict": "STALE_FAIL_OPEN" if fail_open else "STALE",
+                    "reason": f"clid_reading_{int(age_bars)}_bars_old",
+                    "reading": rd,
+                    "bar": rd.get("last_bar"),
+                }
+        except Exception:
+            return {
+                "approved": fail_open,
+                "verdict": "BAD_BAR_FAIL_OPEN" if fail_open else "BAD_BAR",
+                "reason": "invalid_clid_bar",
+                "reading": rd,
+            }
+        d = 1 if str(direction).upper() in ("BUY", "LONG", "1", "+1") else -1
+        disp = self._clid_factor(rd, "DISPLACEMENT", d)
+        conv = self._clid_factor(rd, "CONVICTION", d)
+        rej = self._clid_factor(rd, "REJECTION_ASYMMETRY", d)
+        struct = self._clid_factor(rd, "STRUCTURAL_LOCATION", d)
+        ctx = self._clid_factor(rd, "CONTEXT_ALIGNMENT", d)
+        hyp = rd.get("primary_hypothesis", {}).get("id", "NONE")
+        aligned = (
+            {"BULLISH_CONTROL_STRENGTHENING", "DOWNWARD_CONTROL_WEAKENING"}
+            if d == 1
+            else {"BEARISH_CONTROL_STRENGTHENING", "UPWARD_CONTROL_WEAKENING"}
+        )
+        opposed = (
+            {"BEARISH_CONTROL_STRENGTHENING", "TRANSITION_TO_BEARISH_CONTROL", "UPWARD_CONTROL_WEAKENING"}
+            if d == 1
+            else {"BULLISH_CONTROL_STRENGTHENING", "TRANSITION_TO_BULLISH_CONTROL", "DOWNWARD_CONTROL_WEAKENING"}
+        )
+        factors = {
+            "disp": round(disp, 3), "conv": round(conv, 3), "rej": round(rej, 3),
+            "struct": round(struct, 3), "ctx": round(ctx, 3),
+        }
+        base = {
+            "reading": rd,
+            "factors": factors,
+            "hypothesis": hyp,
+            "revision": rd.get("revision"),
+            "confidence": rd.get("confidence"),
+            "decision": rd.get("decision_implication", {}).get("state"),
+            "bar": rd.get("last_bar"),
+        }
+        if mode == "entry":
+            checks = []
+            if (
+                disp > getattr(cfg, "CLID_OVERSEER_DISP_MIN", 0.40)
+                and getattr(cfg, "CLID_OVERSEER_CONV_NEG_MAX", -0.25) < conv < 0
+                and rej > getattr(cfg, "CLID_OVERSEER_REJ_ABSORB_MIN", -0.30)
+            ):
+                checks.append("impulse_trap")
+            if struct < getattr(cfg, "CLID_OVERSEER_STRUCT_MIN", -0.45) and conv < 0:
+                checks.append("structural_opposition")
+            if ctx < getattr(cfg, "CLID_OVERSEER_CTX_MIN", -0.50) and conv < -0.05:
+                checks.append("context_conflict")
+            if rd.get("confidence") == "high" and hyp in opposed:
+                checks.append("high_conf_opposition")
+            if rd.get("revision") == "REVERSED" and hyp in opposed:
+                checks.append("reversal_warning")
+            out = (
+                {**base, "approved": False, "verdict": "VETO", "reason": ",".join(checks)}
+                if checks
+                else {**base, "approved": True, "verdict": "APPROVE", "reason": "aligned_or_neutral"}
+            )
+        elif mode == "early_close":
+            if (
+                conv < getattr(cfg, "CLID_OVERSEER_EARLY_CONV_MAX", -0.05)
+                and rej < getattr(cfg, "CLID_OVERSEER_EARLY_REJ_MAX", 0.0)
+            ) or (rd.get("confidence") == "high" and hyp in opposed and conv < 0):
+                out = {**base, "approved": True, "verdict": "EARLY_CLOSE", "reason": "clid_control_lost"}
+            else:
+                out = {**base, "approved": False, "verdict": "HOLD", "reason": "no_control_loss"}
+        else:
+            if (
+                conv > getattr(cfg, "CLID_OVERSEER_HOLD_CONV_MIN", 0.05)
+                and rej < getattr(cfg, "CLID_OVERSEER_HOLD_REJ_MAX", 0.0)
+                and disp > getattr(cfg, "CLID_OVERSEER_HOLD_DISP_MIN", 0.40)
+                and hyp in aligned
+                and rd.get("revision") != "REVERSED"
+            ):
+                out = {**base, "approved": False, "verdict": "HOLD", "reason": "clid_supports_continuation"}
+            else:
+                out = {**base, "approved": True, "verdict": "APPROVE", "reason": "exit_approved"}
+        self._clid_overseer_decisions[sym] = {
+            "verdict": out["verdict"],
+            "reason": out["reason"],
+            "bar": out["bar"],
+            "direction": d,
+            "mode": mode,
+            "factors": factors,
+            "hypothesis": hyp,
+        }
+        if getattr(cfg, "CLID_LOG_ENABLED", False):
+            key = f"{out['bar']}|{mode}|{out['verdict']}|{d}"
+            if self._clid_last_log.get(sym + ":ov") != key:
+                self._clid_last_log[sym + ":ov"] = key
+                self.logger.info(
+                    f"[CLID OVERSEER {sym}] {mode.upper()} {out['verdict']} ({out['reason']}) "
+                    f"dir={d:+d} hyp={hyp} rev={out['revision']} conf={out['confidence']} "
+                    f"disp={disp:+.2f} conv={conv:+.2f} rej={rej:+.2f} ctx={ctx:+.2f} struct={struct:+.2f}"
+                )
+        return out
+
+    def _clid_early_entry(self, sym: str, current_price: float, eng) -> Optional[Dict]:
+        enabled = (
+            getattr(cfg, "CLID_OVERSEER_ENABLED", False)
+            and getattr(cfg, "CLID_OVERSEER_EARLY_ENTRY_ENABLED", False)
+            and getattr(cfg, "CLID_ENABLED", False)
+            and _HAS_CLID
+        )
+        if not enabled:
+            return None
+        rd = self._clid_readings.get(sym)
+        if not rd or rd.get("data_quality", {}).get("status", "OK") != "OK":
+            return None
+        if rd.get("confidence") not in ("moderate", "high") or rd.get("ambiguity") == "high":
+            return None
+        last_bar = rd.get("last_bar", "")
+        if last_bar == self._symbol_clid_early_last_bar.get(sym):
+            return None
+        hyp = rd.get("primary_hypothesis", {}).get("id", "NONE")
+        cmin = float(getattr(cfg, "CLID_OVERSEER_EARLY_ENTRY_CONV_MIN", 0.15))
+        dmin = float(getattr(cfg, "CLID_OVERSEER_EARLY_ENTRY_DISP_MIN", 0.45))
+        rmax = float(getattr(cfg, "CLID_OVERSEER_EARLY_ENTRY_REJ_MAX", -0.20))
+        best = None
+        for d in (1, -1):
+            aligned = (
+                {"BULLISH_CONTROL_STRENGTHENING", "DOWNWARD_CONTROL_WEAKENING"}
+                if d == 1
+                else {"BEARISH_CONTROL_STRENGTHENING", "UPWARD_CONTROL_WEAKENING"}
+            )
+            if hyp not in aligned:
+                continue
+            conv = self._clid_factor(rd, "CONVICTION", d)
+            disp = self._clid_factor(rd, "DISPLACEMENT", d)
+            rej = self._clid_factor(rd, "REJECTION_ASYMMETRY", d)
+            if conv <= cmin or disp <= dmin or rej >= rmax:
+                continue
+            strength = conv + disp - rej
+            if best is None or strength > best[0]:
+                best = (strength, d, conv, disp, rej)
+        if best is None:
+            return None
+        prev = self._symbol_clid_early_last_bar.get(sym)
+        cooldown = int(getattr(cfg, "CLID_OVERSEER_EARLY_ENTRY_COOLDOWN_BARS", 6))
+        try:
+            if prev and last_bar:
+                pb = datetime.strptime(prev, "%Y-%m-%d %H:%M")
+                cb = datetime.strptime(last_bar, "%Y-%m-%d %H:%M")
+                if (cb - pb).total_seconds() / 300 < cooldown:
+                    return None
+        except Exception:
+            pass
+        _, d, conv, disp, rej = best
+        direction = "BUY" if d == 1 else "SELL"
+        ov = self._clid_overseer(sym, direction, "entry")
+        if not ov["approved"]:
+            return None
+        self._symbol_clid_early_last_bar[sym] = last_bar
+        self.logger.info(
+            f"[CLID OVERSEER {sym}] EARLY_ENTRY {direction} hyp={hyp} bar={last_bar} "
+            f"disp={disp:+.2f} conv={conv:+.2f} rej={rej:+.2f}"
+        )
+        return {
+            "direction": direction,
+            "score": round(min(1.0, 0.5 + 0.25 * (conv + disp)), 3),
+            "price": current_price,
+            "candle_open": current_price,
+            "sl": None,
+            "tp1": None,
+            "signal_type": "clid_early",
+            "atr": eng.atr if eng.atr > 0 else (current_price * 0.001),
+            "high_volatility": False,
+            "bar_time": time.time(),
+            "gate_ok": True,
+            "regime": "pessimistic",
+        }
+
     def _pull_refresh(self, sym: str, pull_eng) -> Optional[pd.DataFrame]:
         """Fetch fresh M1 bars for the pull engine (long history on a refresh
         timer, short tail every tick). Returns the recent frame or None."""
@@ -1050,11 +1315,13 @@ class Bot:
                 self._symbol_pull_cache_ts[sym] = now
                 if fetched is not None and len(fetched) > 0:
                     pull_eng.set_history(fetched)
+                    self._clid_observe(sym, fetched)
         except Exception as e:
             self.logger.warning(f"[{sym}] Pull M1 history refresh failed: {e}")
         try:
             recent = self.client.get_rates(sym, 1, 30)
             if recent is not None and len(recent) > 0:
+                self._clid_observe(sym, recent)
                 return recent
         except Exception as e:
             if time.time() - self._last_pull_warn_ts > 600:
@@ -1493,6 +1760,14 @@ class Bot:
             self.logger.warning(f"[{sym}] Pull eval failed: {e}")
             return None
         if action is None or action.get("type") != "enter":
+            return self._clid_early_entry(sym, current_price, eng)
+        ov = self._clid_overseer(sym, action["direction"], "entry")
+        if not ov["approved"]:
+            eng.cancel_entry()
+            self.logger.signal(
+                f"[{sym}] CLID OVERSEER VETO entry {action['direction']} "
+                f"({ov['reason']}) bar={ov.get('bar')} hyp={ov.get('hypothesis')}"
+            )
             return None
         atr = eng.atr if eng.atr > 0 else (current_price * 0.001)
         pull_quality = min(1.0, (eng.pull_r / max(eng.atr, 1e-6)) * 10) if eng.atr > 0 else 0.5
@@ -1771,6 +2046,8 @@ class Bot:
                 self._symbol_states[sym] = self.STATES["IDLE"]
                 self._symbol_event_start_ts[sym] = None
                 self._symbol_pull_entry[sym] = False
+                self._symbol_clid_hold_start.pop(sym, None)
+                self._symbol_clid_entry_bar.pop(sym, None)
                 return
             else:
                 recent = self._pull_refresh(sym, eng)
@@ -1799,12 +2076,64 @@ class Bot:
                             self._symbol_states[sym] = self.STATES["IDLE"]
                             self._symbol_event_start_ts[sym] = None
                             self._symbol_pull_entry[sym] = False
+                            self._symbol_clid_hold_start.pop(sym, None)
+                            self._symbol_clid_entry_bar.pop(sym, None)
                             return
                 if action is None or action.get("type") != "exit":
                     self._sync_pull_trail_stop(sym, pos)
                 floor_action = self._profit_floor_exit(sym, pos, eng)
                 if floor_action is not None and (action is None or action.get("type") != "exit"):
                     action = floor_action
+                direction_int = 1 if str(direction).upper() == "BUY" else -1
+                if getattr(cfg, "CLID_OVERSEER_EARLY_CLOSE_ENABLED", False):
+                    ov_early = self._clid_overseer(sym, direction_int, "early_close")
+                    if ov_early.get("verdict") == "EARLY_CLOSE":
+                        min_bars = int(getattr(cfg, "CLID_OVERSEER_EARLY_MIN_BARS", 1))
+                        entry_bar = self._symbol_clid_entry_bar.get(sym)
+                        bar_now = ov_early.get("bar")
+                        allow = True
+                        try:
+                            if entry_bar and bar_now:
+                                eb = datetime.strptime(entry_bar, "%Y-%m-%d %H:%M")
+                                bn = datetime.strptime(bar_now, "%Y-%m-%d %H:%M")
+                                allow = (bn - eb).total_seconds() / 300 >= min_bars
+                        except Exception:
+                            allow = True
+                        if allow:
+                            action = {"type": "exit", "reason": "clid_early_close"}
+                if (
+                    action is not None
+                    and action.get("type") == "exit"
+                    and action.get("reason") not in ("clid_early_close", "pump_tip", "signal_flip")
+                ):
+                    ov_hold = self._clid_overseer(sym, direction_int, "hold")
+                    if ov_hold.get("verdict") == "HOLD":
+                        bar_now = ov_hold.get("bar")
+                        start = self._symbol_clid_hold_start.get(sym)
+                        if start != bar_now:
+                            self._symbol_clid_hold_start[sym] = bar_now or "unknown"
+                        max_bars = int(getattr(cfg, "CLID_OVERSEER_HOLD_MAX_BARS", 6))
+                        expired = False
+                        try:
+                            if start and bar_now and start != "unknown":
+                                sb = datetime.strptime(start, "%Y-%m-%d %H:%M")
+                                bn = datetime.strptime(bar_now, "%Y-%m-%d %H:%M")
+                                expired = (bn - sb).total_seconds() / 300 >= max_bars
+                        except Exception:
+                            expired = True
+                        if not expired:
+                            self.logger.signal(
+                                f"[{sym}] CLID OVERSEER HOLD overrides {action.get('reason')} "
+                                f"({ov_hold['reason']}) bar={bar_now}"
+                            )
+                            self._sync_pull_trail_stop(sym, pos)
+                            self._sync_pull_disaster_stop(sym, pos)
+                            return
+                        self._symbol_clid_hold_start.pop(sym, None)
+                    else:
+                        self._symbol_clid_hold_start.pop(sym, None)
+                else:
+                    self._symbol_clid_hold_start.pop(sym, None)
                 if action is None or action.get("type") != "exit":
                     # Wall-clock max_hold watchdog: the engine's exit circuit
                     # increments _hold only while completed M5 bars flow through
@@ -1839,6 +2168,8 @@ class Bot:
                                 self._symbol_pull_disaster_stop[sym] = 0.0
                                 self._symbol_pull_disaster_bar.pop(sym, None)
                                 self._symbol_pull_last_pos[sym] = {}
+                                self._symbol_clid_hold_start.pop(sym, None)
+                                self._symbol_clid_entry_bar.pop(sym, None)
                                 await self._notify(
                                     "trade_close",
                                     f"Trade Closed — {sym}",
@@ -1882,6 +2213,8 @@ class Bot:
                     self._symbol_pull_disaster_stop[sym] = 0.0
                     self._symbol_pull_disaster_bar.pop(sym, None)
                     self._symbol_pull_last_pos[sym] = {}
+                    self._symbol_clid_hold_start.pop(sym, None)
+                    self._symbol_clid_entry_bar.pop(sym, None)
                     await self._notify(
                         "trade_close",
                         f"Trade Closed — {sym}",
@@ -2117,13 +2450,18 @@ class Bot:
             fill_positions = [p for p in self.position_manager.open_positions if p.get("_symbol_code") == sym]
             if fill_positions:
                 actual_fill = fill_positions[0].get("price_open", current_price)
-            if signal.get("signal_type") == "pull":
+            if signal.get("signal_type") in ("pull", "clid_early"):
                 # Pull trade: the engine state machine owns all exits from here
                 # (pump / trail / signal-flip), anchored at the ACTUAL fill.
                 pull_eng = self._symbol_pull_engine.get(sym)
                 if pull_eng is not None:
-                    pull_eng.confirm_entry(actual_fill)
+                    if signal.get("signal_type") == "clid_early":
+                        pull_eng.adopt_early_entry(actual_fill, direction, signal.get("regime", "pessimistic"))
+                    else:
+                        pull_eng.confirm_entry(actual_fill)
                     self._symbol_pull_entry[sym] = True
+                    rd = self._clid_readings.get(sym) or {}
+                    self._symbol_clid_entry_bar[sym] = rd.get("last_bar", "")
                     self._arm_pull_disaster_stop(
                         sym, ticket, direction, actual_fill, atr_at_entry
                     )
@@ -2140,7 +2478,7 @@ class Bot:
             )
         else:
             self._symbol_states[sym] = self.STATES["IDLE"]
-            if signal.get("signal_type") == "pull":
+            if signal.get("signal_type") in ("pull", "clid_early"):
                 pull_eng = self._symbol_pull_engine.get(sym)
                 if pull_eng is not None:
                     pull_eng.cancel_entry()
@@ -2187,6 +2525,8 @@ class Bot:
             "magic": self.magic,
             "signal": signal,
             "news": news,
+            "clid": dict(self._clid_readings),
+            "clid_overseer": dict(self._clid_overseer_decisions),
             "positions": self.position_manager.summary(),
             "risk": {},
             "starting_balance": round(self._starting_balance, 2) if self._starting_balance else None,
