@@ -203,24 +203,16 @@ class FailoverManager:
         self._db_url = url
 
         if "postgres" in url:
-            pg_url = url.replace("postgresql+asyncpg://", "postgresql://", 1)
-            try:
-                import asyncpg
-                self._pool = await asyncio.wait_for(
-                    asyncpg.create_pool(
-                        pg_url, min_size=1, max_size=2,
-                        command_timeout=OP_TIMEOUT, statement_cache_size=0,
-                    ),
-                    timeout=OP_TIMEOUT,
-                )
+            from app import database as db_mod
+            self._pool = db_mod.get_pool()
+            if self._pool is not None:
                 logger.info(
-                    f"Failover using dedicated asyncpg pool (instance={self.instance_id})"
+                    f"Failover using shared asyncpg pool (instance={self.instance_id})"
                 )
-            except Exception as e:
-                self._pool = None
-                logger.error(
-                    f"Failover could not open dedicated asyncpg pool ({e}); "
-                    f"falling back to shared database"
+            else:
+                logger.info(
+                    f"Failover using shared database ({url or 'unknown backend'}; "
+                    f"instance={self.instance_id})"
                 )
         else:
             logger.info(

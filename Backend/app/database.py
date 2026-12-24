@@ -10,6 +10,15 @@ _env_url = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
 DB_ENV_PRESENT = bool(_env_url)
 LAST_DB_ERROR = ""
 
+DB_TIMEOUT = float(os.getenv("DB_TIMEOUT_SECONDS", "30"))
+PG_MIN_SIZE = 1
+PG_MAX_SIZE = 3
+
+if _env_url.startswith("postgres://"):
+    _env_url = _env_url.replace("postgres://", "postgresql://", 1)
+if _env_url.startswith("postgresql://") and "+" not in _env_url:
+    _env_url = _env_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+
 
 def _redact_db_error(value) -> str:
     text = str(value)
@@ -24,6 +33,7 @@ def _redact_db_error(value) -> str:
 SUPABASE_POOLER_REGIONS = (
     "us-east-1",
     "us-east-2",
+    "ca-central-1",
     "us-west-1",
     "us-west-2",
     "eu-west-1",
@@ -38,30 +48,120 @@ SUPABASE_POOLER_REGIONS = (
     "ap-northeast-1",
     "ap-northeast-2",
     "sa-east-1",
-    "ca-central-1",
 )
 
-if _env_url.startswith("postgres://"):
-    _env_url = _env_url.replace("postgres://", "postgresql://", 1)
-if _env_url.startswith("postgresql://") and "+" not in _env_url:
-    _env_url = _env_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+_PARAM_RE = re.compile(r"(?<!:):([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def to_positional(sql: str, values=None):
+    values = values or {}
+    mapping = {}
+    args = []
+    out = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch in ("'", '"'):
+            q = ch
+            start = i
+            i += 1
+            while i < n:
+                if sql[i] == q:
+                    if i + 1 < n and sql[i + 1] == q:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append(sql[start:i])
+            continue
+        if sql.startswith("--", i):
+            end = sql.find("\n", i)
+            end = n if end == -1 else end
+            out.append(sql[i:end])
+            i = end
+            continue
+        if sql.startswith("/*", i):
+            end = sql.find("*/", i + 2)
+            end = n if end == -1 else end + 2
+            out.append(sql[i:end])
+            i = end
+            continue
+        if ch == ":" and not sql.startswith("::", i):
+            m = _PARAM_RE.match(sql, i)
+            if m:
+                name = m.group(1)
+                if name not in mapping:
+                    mapping[name] = len(args) + 1
+                    args.append(values.get(name))
+                out.append(f"${mapping[name]}")
+                i = m.end()
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out), args
+
+
+class PgDatabase:
+    def __init__(self, url: str):
+        self.url = url.replace("postgresql+asyncpg://", "postgresql://", 1)
+        self._pool = None
+
+    @property
+    def is_connected(self) -> bool:
+        return self._pool is not None and not self._pool._closed
+
+    def get_pool(self):
+        return self._pool
+
+    async def connect(self):
+        if self._pool is not None:
+            return
+        import asyncpg
+        self._pool = await asyncpg.create_pool(
+            self.url,
+            min_size=PG_MIN_SIZE,
+            max_size=PG_MAX_SIZE,
+            command_timeout=DB_TIMEOUT,
+            timeout=15,
+            statement_cache_size=0,
+            max_queries=50000,
+            max_inactive_connection_lifetime=300,
+        )
+
+    async def disconnect(self):
+        pool = self._pool
+        self._pool = None
+        if pool is not None:
+            await pool.close()
+
+    async def fetch_one(self, sql, values=None):
+        q, args = to_positional(sql, values)
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(q, *args)
+        return dict(row) if row is not None else None
+
+    async def fetch_all(self, sql, values=None):
+        q, args = to_positional(sql, values)
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(q, *args)
+        return [dict(r) for r in rows]
+
+    async def fetch_val(self, sql, values=None, column=0):
+        q, args = to_positional(sql, values)
+        async with self._pool.acquire() as conn:
+            return await conn.fetchval(q, *args, column=column)
+
+    async def execute(self, sql, values=None):
+        q, args = to_positional(sql, values)
+        async with self._pool.acquire() as conn:
+            return await conn.execute(q, *args)
+
 
 database = Database(SQLITE_URL)
 
-# ---------------------------------------------------------------------------
-# Serialized access layer.
-#
-# The `databases` library wraps every asyncio task in a per-task connection
-# wrapper whose acquire assertion ("Connection is already acquired") is
-# fragile under concurrency/cancellation; SQLite additionally rejects
-# concurrent writers ("database is locked").  Routing EVERY operation through
-# a single lock serializes all access, which deterministically prevents both
-# failure modes.  Transient errors are retried once with a short backoff so a
-# single hiccup can never propagate to callers.
-# ---------------------------------------------------------------------------
 _db_lock = asyncio.Lock()
-DB_TIMEOUT = float(os.getenv("DB_TIMEOUT_SECONDS", "6"))
-
 _LOCKED_MARKERS = (
     "already acquired",
     "database is locked",
@@ -72,12 +172,18 @@ _LOCKED_MARKERS = (
 
 
 def _make_database(url: str):
-    kwargs = {"statement_cache_size": 0}
     if url.startswith("postgres"):
-        kwargs["command_timeout"] = DB_TIMEOUT
-        kwargs["min_size"] = 1
-        kwargs["max_size"] = 5
-    return Database(url, **kwargs)
+        return PgDatabase(url)
+    return Database(url)
+
+
+def _uses_pg() -> bool:
+    return isinstance(database, PgDatabase) or str(getattr(database, "url", "")).startswith("postgres")
+
+
+def get_pool():
+    pool = getattr(database, "get_pool", None)
+    return pool() if callable(pool) else None
 
 
 async def _reset_connection():
@@ -92,7 +198,7 @@ async def _reset_connection():
         return
     fresh = _make_database(_env_url)
     try:
-        await asyncio.wait_for(fresh.connect(), timeout=10)
+        await asyncio.wait_for(fresh.connect(), timeout=15)
         database = fresh
         try:
             if old is not fresh and getattr(old, "is_connected", False):
@@ -105,11 +211,6 @@ async def _reset_connection():
                 await asyncio.wait_for(fresh.disconnect(), timeout=5)
         except Exception:
             pass
-        # keep previous database object; caller may retry
-
-
-def _uses_pg() -> bool:
-    return str(getattr(database, "url", "")).startswith("postgres")
 
 
 async def _serialized(coro_factory):
@@ -118,6 +219,8 @@ async def _serialized(coro_factory):
         acquired = False
         try:
             if _uses_pg():
+                if not getattr(database, "is_connected", False):
+                    await asyncio.wait_for(database.connect(), timeout=15)
                 return await asyncio.wait_for(coro_factory(), timeout=DB_TIMEOUT)
             await asyncio.wait_for(_db_lock.acquire(), timeout=DB_TIMEOUT)
             acquired = True
@@ -131,15 +234,20 @@ async def _serialized(coro_factory):
                 or "cancel" in msg
                 or "databasebackend is not running" in msg
                 or "is not connected" in msg
+                or "connection is closed" in msg
+                or "pool is closed" in msg
                 or any(m in msg for m in _LOCKED_MARKERS)
             )
             if isinstance(e, asyncio.CancelledError):
                 raise
             if attempt == 2 or not retryable:
                 raise
-            needs_reset = ("databasebackend is not running" in msg
-                           or "is not connected" in msg)
-            if needs_reset:
+            if _uses_pg() and ("closed" in msg or "not connected" in msg or "not running" in msg):
+                try:
+                    await _reset_connection()
+                except Exception:
+                    pass
+            elif not _uses_pg() and ("databasebackend is not running" in msg or "is not connected" in msg):
                 try:
                     await _reset_connection()
                 except Exception:
@@ -362,15 +470,16 @@ def _pg_url_candidates(url: str) -> list[str]:
     elif host.startswith("db.") and host.endswith(".supabase.co") and user == "postgres":
         project = host[3:-len(".supabase.co")]
     if project:
-        for region in SUPABASE_POOLER_REGIONS:
-            candidate = _build_pooler_url(
-                parts,
-                f"postgres.{project}",
-                f"aws-0-{region}.pooler.supabase.com",
-                port,
-            )
-            if candidate not in candidates:
-                candidates.append(candidate)
+        for prefix in ("aws-1", "aws-0"):
+            for region in SUPABASE_POOLER_REGIONS:
+                candidate = _build_pooler_url(
+                    parts,
+                    f"postgres.{project}",
+                    f"{prefix}-{region}.pooler.supabase.com",
+                    port,
+                )
+                if candidate not in candidates:
+                    candidates.append(candidate)
     return candidates
 
 
@@ -378,21 +487,20 @@ async def _try_pg() -> bool:
     global LAST_DB_ERROR, _env_url
     last_error = ""
     for url in _pg_url_candidates(_env_url):
-        for attempt in range(1, 3):
-            test_db = _make_database(url)
+        test_db = _make_database(url)
+        try:
+            await asyncio.wait_for(test_db.connect(), timeout=10)
+            await asyncio.wait_for(test_db.execute("SELECT 1"), timeout=10)
+            _env_url = url
+            LAST_DB_ERROR = ""
+            return True
+        except Exception as exc:
+            last_error = f"{urlsplit(url).hostname} failed: {_redact_db_error(exc)}"
+        finally:
             try:
-                await asyncio.wait_for(test_db.connect(), timeout=15)
-                await asyncio.wait_for(test_db.execute("SELECT 1"), timeout=15)
-                _env_url = url
-                LAST_DB_ERROR = ""
-                return True
-            except Exception as exc:
-                last_error = f"{urlsplit(url).hostname} attempt {attempt}/2 failed: {_redact_db_error(exc)}"
-            finally:
-                try:
-                    await test_db.disconnect()
-                except Exception:
-                    pass
+                await test_db.disconnect()
+            except Exception:
+                pass
     LAST_DB_ERROR = last_error or "PostgreSQL connection failed"
     return False
 
@@ -422,61 +530,36 @@ async def init_db():
         ok = await _try_pg()
         if not ok:
             raise RuntimeError(LAST_DB_ERROR or "DATABASE_URL is configured but PostgreSQL connection failed")
-        if ok:
-            try:
-                db = _make_database(_env_url)
-                await asyncio.wait_for(db.connect(), timeout=15)
-                for sql in ALL_TABLES_PG:
-                    await db.execute(sql)
-                for col in ["active"]:
-                    try:
-                        await db.execute(f"ALTER TABLE accounts ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
-                    except Exception:
-                        pass
-                for col_sql in (
-                    "ALTER TABLE accounts ADD COLUMN account_id TEXT",
-                    "ALTER TABLE accounts ADD COLUMN client_id TEXT",
-                    "ALTER TABLE monthly_periods ADD COLUMN net_deposits REAL DEFAULT 0.0",
-                ):
-                    try:
-                        await db.execute(col_sql)
-                    except Exception:
-                        pass
+        db = _make_database(_env_url)
+        await asyncio.wait_for(db.connect(), timeout=15)
+        database = db
+        existing = await db.fetch_val("SELECT to_regclass('public.accounts')")
+        if existing is None:
+            for sql in ALL_TABLES_PG:
+                await db.execute(sql)
+            for col_sql in (
+                "ALTER TABLE accounts ADD COLUMN active INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE accounts ADD COLUMN account_id TEXT",
+                "ALTER TABLE accounts ADD COLUMN client_id TEXT",
+                "ALTER TABLE monthly_periods ADD COLUMN net_deposits REAL DEFAULT 0.0",
+                "CREATE INDEX IF NOT EXISTS idx_accounts_client_id ON accounts(client_id)",
+                "CREATE INDEX IF NOT EXISTS idx_trial_trade_days_ident ON trial_trade_days(identifier)",
+                "CREATE INDEX IF NOT EXISTS idx_trade_history_ident_closed ON trade_history(identifier, closed_at)",
+                "CREATE INDEX IF NOT EXISTS idx_equity_snapshots_ident_ts ON equity_snapshots(identifier, ts)",
+                "ALTER PUBLICATION supabase_realtime ADD TABLE notifications",
+                "ALTER TABLE notifications ENABLE ROW LEVEL SECURITY",
+                """DO $$ BEGIN
+                    CREATE POLICY IF NOT EXISTS "anon_read_notifications"
+                    ON notifications FOR SELECT
+                    USING (true);
+                EXCEPTION WHEN duplicate_object THEN NULL;
+                END $$;""",
+            ):
                 try:
-                    await db.execute("CREATE INDEX IF NOT EXISTS idx_accounts_client_id ON accounts(client_id)")
+                    await db.execute(col_sql)
                 except Exception:
                     pass
-                for _sql in [
-                    "CREATE INDEX IF NOT EXISTS idx_trial_trade_days_ident ON trial_trade_days(identifier)",
-                    "CREATE INDEX IF NOT EXISTS idx_trade_history_ident_closed ON trade_history(identifier, closed_at)",
-                    "CREATE INDEX IF NOT EXISTS idx_equity_snapshots_ident_ts ON equity_snapshots(identifier, ts)",
-                ]:
-                    try:
-                        await db.execute(_sql)
-                    except Exception:
-                        pass
-                database = db
-                # Enable Supabase Realtime on notifications table
-                try:
-                    await db.execute("ALTER PUBLICATION supabase_realtime ADD TABLE notifications")
-                except Exception:
-                    pass  # already added
-                # Permissive RLS so the anon key can read notifications
-                try:
-                    await db.execute("ALTER TABLE notifications ENABLE ROW LEVEL SECURITY")
-                    await db.execute("""
-                        DO $$ BEGIN
-                            CREATE POLICY IF NOT EXISTS "anon_read_notifications"
-                            ON notifications FOR SELECT
-                            USING (true);
-                        EXCEPTION WHEN duplicate_object THEN NULL;
-                        END $$;
-                    """)
-                except Exception:
-                    pass
-                return
-            except Exception:
-                pass
+        return
     if os.getenv("RENDER") and not _env_url:
         LAST_DB_ERROR = "DATABASE_URL is missing on Render"
         raise RuntimeError(LAST_DB_ERROR)
