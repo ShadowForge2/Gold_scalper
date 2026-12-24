@@ -147,7 +147,14 @@ _POLL_LOCK = asyncio.Lock()
 
 def _poll_rate_key(request: Request, device_id: str) -> str:
     ip = request.client.host if request.client else "unknown"
-    return f"{device_id or 'unknown'}|{ip}"
+    return f"{device_id or 'unknown'}|{ip}|{request.url.path}"
+
+
+def _invalidate_poll_cache(device_id: str) -> None:
+    prefix = f"{device_id or 'unknown'}|"
+    for key in [k for k in _poll_cache if k.startswith(prefix)]:
+        _poll_cache.pop(key, None)
+        _poll_windows.pop(key, None)
 
 
 _poll_counter: int = 0
@@ -749,6 +756,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             _slow("total", t0)
 
             _invalidate_device_cache(did)
+            _invalidate_poll_cache(did)
             clear_auth_failures(save_ident)
             clear_auth_failures(norm_ident)
             try:
@@ -813,6 +821,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not ok:
             return JSONResponse(status_code=404, content={"error": "Account not found"})
         identity.invalidate(identifier)
+        _invalidate_poll_cache(did)
         dev = await get_device(did)
         return {"success": True, "accounts": [sanitize_account(a) for a in (dev.get("accounts") or [])]}
 
@@ -983,6 +992,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             else:
                 bot_pool.add_log(ident, "Demo bot started. Unlimited free usage.", "INFO")
             bot_pool.add_log(ident, "Credentials connected successfully.", "INFO")
+            _invalidate_poll_cache(did)
             return {"message": "Bot started"}
         return JSONResponse(status_code=400, content=result)
 
@@ -1012,6 +1022,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if result["success"]:
             await set_account_active(ident, False)
             bot_pool.add_log(ident, "Bot stopped.", "WARNING")
+            _invalidate_poll_cache(did)
         return result
 
     @app.get("/api/device/bot/state")
@@ -1587,9 +1598,6 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
 
     @app.get("/api/device/subscription")
     async def device_subscription(request: Request, device_id: str = Header(None, alias="X-Device-Id")):
-        cached = await _poll_check(request, device_id)
-        if cached is not None:
-            return cached
         if not _db_ok():
             return _no_db()
         did = device_id or "unknown"
@@ -1614,8 +1622,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 if dr == 1:
                     bot_pool.add_log_once(ident, "Trial ends tomorrow! Subscribe to continue.", "WARNING")
                 elif 2 <= dr <= 3:
-                    bot_pool.add_log_once(ident, f"Trial ending in {dr} day(s). Please subscribe.", "WARNING")
-        _poll_store(_poll_rate_key(request, device_id), sub)
+                    bot_pool.add_log(ident, f"Trial ending in {dr} day(s). Please subscribe.", "WARNING")
         return sub
 
     @app.post("/api/device/subscription/check")
