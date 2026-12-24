@@ -140,20 +140,24 @@ def _pick_account(dev: Optional[Dict], identifier: str = None, prefer_demo: Opti
 # an error to the user.
 _POLL_WINDOW_SECONDS = int(os.environ.get("POLL_WINDOW_SECONDS", "10"))
 _POLL_MAX_REQUESTS = int(os.environ.get("POLL_MAX_REQUESTS", "15"))
+_SESSION_CACHE_TTL = float(os.environ.get("SESSION_CACHE_TTL_SECONDS", "86400"))
+_SESSION_CACHE_MAX = int(os.environ.get("SESSION_CACHE_MAX_ENTRIES", "2000"))
 _poll_windows: Dict[str, deque] = {}
 _poll_cache: Dict[str, dict] = {}
+_poll_ts: Dict[str, float] = {}
 _POLL_LOCK = asyncio.Lock()
 
 
 def _poll_rate_key(request: Request, device_id: str) -> str:
     ip = request.client.host if request.client else "unknown"
-    return f"{device_id or 'unknown'}|{ip}|{request.url.path}"
+    return f"{device_id or 'unknown'}|{ip}|{request.url.path}|{request.url.query}"
 
 
 def _invalidate_poll_cache(device_id: str) -> None:
     prefix = f"{device_id or 'unknown'}|"
     for key in [k for k in _poll_cache if k.startswith(prefix)]:
         _poll_cache.pop(key, None)
+        _poll_ts.pop(key, None)
         _poll_windows.pop(key, None)
 
 
@@ -177,23 +181,40 @@ async def _poll_check(request: Request, device_id: str) -> Optional[dict]:
         while window and window[0] < now - _POLL_WINDOW_SECONDS:
             window.popleft()
         if len(window) >= _POLL_MAX_REQUESTS:
+            ts = _poll_ts.get(key, 0)
+            if now - ts > _SESSION_CACHE_TTL:
+                _poll_cache.pop(key, None)
+                _poll_ts.pop(key, None)
+                window.clear()
+                return None
             return _poll_cache.get(key)
         window.append(now)
         return None
 
 
 def _poll_store(key: str, response: dict) -> None:
-    """Cache a response for silent rate-limit delivery."""
+    """Cache a short-lived response for silent rate-limit delivery."""
     _poll_cache[key] = response
+    _poll_ts[key] = time.time()
+    if len(_poll_cache) > _SESSION_CACHE_MAX:
+        oldest = sorted(_poll_ts, key=_poll_ts.get)[: len(_poll_cache) - _SESSION_CACHE_MAX]
+        for k in oldest:
+            _poll_cache.pop(k, None)
+            _poll_ts.pop(k, None)
+            _poll_windows.pop(k, None)
 
 
 def _poll_prune(now: float = 0.0) -> None:
     """Drop stale entries to bound memory (called opportunistically)."""
     now = now or time.time()
-    stale = [k for k, v in _poll_windows.items() if not v or v[-1] < now - 300]
-    for k in stale:
+    stale_windows = [k for k, v in _poll_windows.items() if not v or v[-1] < now - 300]
+    for k in stale_windows:
         _poll_windows.pop(k, None)
+    stale_cache = [k for k, ts in _poll_ts.items() if now - ts > _SESSION_CACHE_TTL]
+    for k in stale_cache:
         _poll_cache.pop(k, None)
+        _poll_ts.pop(k, None)
+        _poll_windows.pop(k, None)
 
 
 def _fire_async(coro):
@@ -451,6 +472,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             demo=bool(acct.get("demo", True)),
         )
         await set_account_active(identifier, True)
+
+    @app.post("/api/device/sync/ack")
+    async def device_sync_ack(device_id: str = Header(None, alias="X-Device-Id")):
+        _invalidate_poll_cache(device_id or "unknown")
+        return {"ok": True}
 
     # ── Device-based Account Management ──────────────────────────
     @app.get("/api/device/accounts")
@@ -1150,7 +1176,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
 
     # ── Device Bot Trades ───────────────────────────────────────
     @app.get("/api/device/bot/trades")
-    async def device_bot_trades(request: Request, device_id: str = Header(None, alias="X-Device-Id")):
+    async def device_bot_trades(
+        request: Request,
+        device_id: str = Header(None, alias="X-Device-Id"),
+        since: Optional[str] = Query(None),
+    ):
         cached = await _poll_check(request, device_id)
         if cached is not None:
             return cached
@@ -1166,6 +1196,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         ident = str((acct or {}).get("identifier") or "")
         state = bot_pool.get_state(ident)
         trades = []
+        closed = []
         if state and state.get("bot"):
             bot_data = state["bot"]
             acct_data = state.get("account", {})
@@ -1195,11 +1226,14 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             closed = bot_data.get("closed_trades", []) or []
             # Merge persisted long-term history (survives restarts).
             try:
-                rows = await db_mod.fetch_all(
-                    """SELECT ticket,symbol,direction,volume,entry_price,exit_price,profit,swap,opened_at,closed_at,exit_reason,score,balance
-                       FROM trade_history WHERE identifier = :id ORDER BY closed_at DESC LIMIT 1000""",
-                    {"id": ident},
-                )
+                sql = """SELECT ticket,symbol,direction,volume,entry_price,exit_price,profit,swap,opened_at,closed_at,exit_reason,score,balance
+                       FROM trade_history WHERE identifier = :id"""
+                params = {"id": ident}
+                if since:
+                    sql += " AND closed_at > :since"
+                    params["since"] = since
+                sql += " ORDER BY closed_at DESC LIMIT 1000"
+                rows = await db_mod.fetch_all(sql, params)
                 by_key = {str(t.get('ticket')) + '|' + str(t.get('closed_at')): t for t in closed}
                 for r in rows or []:
                     d = dict(r)
@@ -1210,6 +1244,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 closed = list(by_key.values())
             except Exception:
                 pass
+            if since:
+                closed = [
+                    t for t in closed
+                    if str(t.get("closed_at") or t.get("exit_time") or "") > since
+                ]
             for t in closed:
                 closed_at = t.get("closed_at", "")
                 trades.append({
@@ -1227,7 +1266,12 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     "exit_reason": t.get("exit_reason", ""),
                     "balance": t.get("balance", 0),
                 })
-        result = {"trades": trades}
+        cursor = since or ""
+        for t in closed:
+            ts = str(t.get("closed_at") or t.get("exit_time") or "")
+            if ts > cursor:
+                cursor = ts
+        result = {"trades": trades, "cursor": cursor}
         _poll_store(_poll_rate_key(request, device_id), result)
         return result
 
@@ -1306,9 +1350,6 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
     # ── Device Bot Performance ──────────────────────────────────
     @app.get("/api/device/bot/performance")
     async def device_bot_performance(request: Request, device_id: str = Header(None, alias="X-Device-Id")):
-        cached = await _poll_check(request, device_id)
-        if cached is not None:
-            return cached
         if not _db_ok():
             return _no_db()
         did = device_id or "unknown"
@@ -1385,15 +1426,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         result["deposits"] = round(net_dep, 2) if net_dep > 0 else 0.0
         result["withdrawals"] = round(-net_dep, 2) if net_dep < 0 else 0.0
         result["trading_pnl"] = round((balance - starting) - net_dep, 2)
-        _poll_store(_poll_rate_key(request, device_id), result)
         return result
 
     # ── Device Bot Equity Curve ─────────────────────────────────
     @app.get("/api/device/bot/equity_curve")
     async def device_equity_curve(request: Request, period: str = "all", device_id: str = Header(None, alias="X-Device-Id")):
-        cached = await _poll_check(request, device_id)
-        if cached is not None:
-            return cached
         if not _db_ok():
             return _no_db()
         did = device_id or "unknown"
@@ -1578,7 +1615,6 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             points.append({"time": now.isoformat(), "balance": round(live_equity, 2)})
 
         result = {"points": points[-2000:]}
-        _poll_store(_poll_rate_key(request, device_id), result)
         return result
 
     @app.post("/api/device/trades/close_all")
