@@ -699,6 +699,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return {"ok": True, "restored": False, "account": None, "auto_started": False, "already_running": False}
 
         start_state = await _auto_start_saved_account(acct)
+        _invalidate_device_cache(did)
+        _invalidate_poll_cache(did)
         response = {"ok": True, "restored": True, "account": sanitize_account(acct), **start_state}
         error_code = start_state.get("error_code")
         if error_code in ("invalid_credentials", "auth_dropped"):
