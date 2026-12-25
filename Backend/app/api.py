@@ -944,6 +944,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not ok:
             status = 401 if err_msg == INVALID_CREDENTIALS_MESSAGE or "Invalid credentials" in err_msg or "API key is disabled" in err_msg else 400
             return JSONResponse(status_code=status, content={"error": err_msg or INVALID_CREDENTIALS_MESSAGE})
+        clear_auth_failures(ident)
         if mode_switched:
             await db_mod.execute(
                 "UPDATE accounts SET demo = :dm, active = 0 WHERE device_id = :did AND identifier = :id",
