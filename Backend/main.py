@@ -4,7 +4,7 @@ from datetime import datetime
 import uvicorn
 from app.api import create_app
 from app.bot import Bot
-from app.bot_pool import BotPool
+from app.bot_pool import BotPool, account_key
 from app import database as db_mod
 from app.database import init_db
 from app.auth_failures import is_auth_dropped, record_auth_failure
@@ -47,7 +47,8 @@ def _fire_task(coro, name: str = "task"):
 
 
 async def _try_start_user_bot(ident: str, api_key: str, password: str, demo: bool, retries: int = 3):
-    if bot_pool.is_running(ident):
+    bot_key = account_key(ident, demo)
+    if bot_pool.is_running(bot_key):
         return
     if is_auth_dropped(ident):
         bot.logger.warning(f"Skipping restore for {ident}: stopped after repeated auth failures")
@@ -182,7 +183,7 @@ async def _restore_user_bots():
             if not ident or ident in seen:
                 continue
             seen.add(ident)
-            if bot_pool.is_running(ident):
+            if bot_pool.is_running(account_key(ident, bool(acct.get("demo", True)))):
                 continue
             _fire_task(
                 _try_start_user_bot(
@@ -292,18 +293,23 @@ async def email_scheduler_step():
         except Exception as e:
             bot.logger.warning(f"Email scheduler leader check failed: {e}")
     try:
-        rows = await db_mod.fetch_all("SELECT DISTINCT identifier FROM accounts")
+        rows = await db_mod.fetch_all("SELECT identifier, demo FROM accounts")
     except Exception as e:
         bot.logger.warning(f"Email scheduler: account scan failed: {e}")
         return
     if not rows:
         return
+    seen = set()
     for row in rows:
         ident = row["identifier"]
+        if ident in seen:
+            continue
+        seen.add(ident)
         state = None
         try:
-            if bot_pool.is_running(ident):
-                state = await asyncio.to_thread(bot_pool.get_state, ident)
+            key = account_key(ident, bool(row.get("demo", True)))
+            if bot_pool.is_running(key):
+                state = await asyncio.to_thread(bot_pool.get_state, key)
         except Exception:
             state = None
         try:
@@ -344,7 +350,7 @@ async def restore_watchdog_loop():
                     if not ident or ident in seen:
                         continue
                     seen.add(ident)
-                    if bot_pool.is_running(ident):
+                    if bot_pool.is_running(account_key(ident, bool(acct.get("demo", True)))):
                         continue
                     bot.logger.info(f"Watchdog: restoring inactive bot for {ident}")
                     _fire_task(

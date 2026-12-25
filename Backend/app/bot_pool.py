@@ -22,6 +22,18 @@ def _fmt_id(raw: str) -> str:
     return raw.strip().lower()
 
 
+def account_key(identifier: str, demo: bool = True) -> str:
+    base = _fmt_id(identifier or "")
+    if base.endswith("__live"):
+        base = base[:-6]
+    return base if demo else f"{base}__live"
+
+
+def billing_identifier(identifier: str) -> str:
+    key = _fmt_id(identifier or "")
+    return key[:-6] if key.endswith("__live") else key
+
+
 class BotPool:
     def __init__(self):
         self._bots: Dict[str, Bot] = {}
@@ -36,7 +48,21 @@ class BotPool:
 
     def start(self, identifier: str, api_key: str, password: str, demo: bool = True,
               skip_validation: bool = False) -> Dict:
-        ident = _fmt_id(identifier)
+        ident = account_key(identifier, demo)
+        other = account_key(identifier, not demo)
+        if other != ident:
+            with self._lock:
+                other_bot = self._bots.get(other)
+            if other_bot is not None:
+                self.stop(other, close_positions=False)
+                self.clear_session(other)
+        with self._lock:
+            old = self._bots.get(ident)
+            running_demo = bool(getattr(old, "is_demo", demo)) if old else None
+        if old is not None and running_demo is not None and running_demo != bool(demo):
+            self.stop(ident, close_positions=False)
+            self.clear_session(ident)
+
         with self._lock:
             if ident in self._bots:
                 return {"success": False, "error": "Bot already running for this account"}
@@ -55,8 +81,9 @@ class BotPool:
 
             loop = asyncio.new_event_loop()
             bot = Bot(logger=BotLogger(f"Bot-{ident[:8]}"))
-            bot._account_id = ident
+            bot._account_id = billing_identifier(identifier)
             bot._is_demo = bool(demo)
+            bot._history_ident = ident
             bot._state_file = os.path.join(STATE_DIR, f"{ident}.json")
             try:
                 bot.position_manager.owner_identifier = ident
@@ -66,7 +93,14 @@ class BotPool:
             self._bots[ident] = bot
             self._loops[ident] = loop
 
-            creds = {"api_key": api_key, "identifier": identifier, "password": password, "demo": demo}
+            creds = {
+                "api_key": api_key,
+                "identifier": identifier,
+                "password": password,
+                "demo": demo,
+                "_billing_ident": billing_identifier(identifier),
+                "_account_key": ident,
+            }
             t = threading.Thread(target=self._run_bot_thread, args=(ident, bot, loop, creds), daemon=True)
             self._threads[ident] = t
             t.start()
@@ -209,6 +243,35 @@ class BotPool:
             recent = [e for e in merged if str(e.get("time", "")) >= cutoff]
             return recent[-count:]
 
+    def clear_session(self, identifier: str):
+        key = _fmt_id(identifier)
+        with self._lock:
+            bot = self._bots.get(key)
+            if bot is not None:
+                try:
+                    bot.logger.logs[:] = []
+                except Exception:
+                    pass
+                try:
+                    bot.position_manager.closed_history[:] = []
+                    bot.position_manager._closed_tickets.clear()
+                    bot.position_manager.daily_pnl = 0.0
+                    bot.position_manager.event_pnl = 0.0
+                except Exception:
+                    pass
+            self._device_logs.pop(key, None)
+            self._state_cache.pop(key, None)
+            self._state_cache_ts.pop(key, None)
+            self._last_sub_warning.pop(key, None)
+            if hasattr(self, "_last_equity_snap_ts"):
+                self._last_equity_snap_ts.pop(key, None)
+        state_file = os.path.join(STATE_DIR, f"{key}.json")
+        try:
+            if os.path.exists(state_file):
+                os.remove(state_file)
+        except OSError:
+            pass
+
     def list(self) -> List[Dict]:
         with self._lock:
             idents = list(self._bots.keys())
@@ -307,16 +370,16 @@ class BotPool:
             bot.logger.error("Failed to initialize bot with credentials")
             self._write_state(ident, {"state": "STOPPED", "error": "init_failed"})
             self._remove_bot(ident, bot)
-            auth_ident = _fmt_id(creds.get("identifier") or ident)
+            auth_ident = billing_identifier(creds.get("identifier") or ident)
             auth_state = record_auth_failure(auth_ident)
             if auth_state.get("dropped"):
                 message = "Authentication failed 3 times. Stopping retries for this account."
                 bot.logger.error(f"{auth_ident}: {message}")
-                self.add_log(auth_ident, message, "ERROR")
+                self.add_log(ident, message, "ERROR")
             return
 
         if not creds.get("demo", True):
-            orig_ident = creds.get("identifier", ident)
+            orig_ident = billing_identifier(creds.get("_billing_ident") or creds.get("identifier") or ident)
             async def _sub_check():
                 try:
                     bal = 0.0

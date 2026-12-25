@@ -178,6 +178,8 @@ class Bot:
         self._account_id: Optional[str] = None
         self._state_file: Optional[str] = None
         self._last_state_write = 0.0
+        self._last_low_balance_log = 0.0
+        self._history_ident: Optional[str] = None
         self._reconnect_attempts = 0
         self._last_reconnect_time = 0.0
         self._reconnect_backoff_max = 60.0
@@ -241,6 +243,20 @@ class Bot:
         return " | ".join(parts) if parts else "per-instrument (n/a)"
 
 
+    def _low_balance_msg(self, balance: float) -> str:
+        return (
+            f"Insufficient funds, please top up your account to continue trading. "
+            f"Low balance (${balance:.2f}) — waiting for deposit. "
+            f"Minimum ${cfg.MIN_BALANCE:.2f} required to start trading."
+        )
+
+    def _log_low_balance(self, balance: float, force: bool = False):
+        now = time.time()
+        if not force and now - self._last_low_balance_log < 60:
+            return
+        self._last_low_balance_log = now
+        self.logger.warning(self._low_balance_msg(balance))
+
     async def _notify(self, ntype: str, title: str, message: str, data: Optional[Dict] = None):
         ident = getattr(self, '_account_id', None) or cfg.CAPITAL_IDENTIFIER or "unknown"
         try:
@@ -291,10 +307,7 @@ class Bot:
                     f"Leverage (per instrument): {self._fmt_leverages(info.get('leverages'))}"
                 )
                 if info["balance"] < cfg.MIN_BALANCE:
-                    self.logger.warning(
-                        f"Balance ${info['balance']:.2f} below minimum ${cfg.MIN_BALANCE:.2f}. "
-                        f"Bot waiting for funds..."
-                    )
+                    self._log_low_balance(info["balance"], force=True)
                     self.state = self.STATES["WAITING_FOR_FUNDS"]
                     for sym in self.symbols:
                         self._symbol_states[sym] = self.STATES["WAITING_FOR_FUNDS"]
@@ -344,7 +357,7 @@ class Bot:
                     f"Leverage (per instrument): {self._fmt_leverages(info.get('leverages'))}"
                 )
                 if info["balance"] < cfg.MIN_BALANCE:
-                    self.logger.warning(f"Balance ${info['balance']:.2f} below minimum ${cfg.MIN_BALANCE:.2f}")
+                    self._log_low_balance(info["balance"], force=True)
                     self.state = self.STATES["WAITING_FOR_FUNDS"]
                     for sym in self.symbols:
                         self._symbol_states[sym] = self.STATES["WAITING_FOR_FUNDS"]
@@ -676,21 +689,37 @@ class Bot:
 
         acct = self.client.get_account_info()
         balance = acct.get("balance", 0) if acct else 0
+        has_open = pnl_data.get("open_count", 0) > 0
 
-        if self.state not in (self.STATES["IN_TRADE"], self.STATES["WAITING_FOR_FUNDS"]):
-            if balance < cfg.MIN_BALANCE:
-                self.logger.warning(
-                    f"Balance ${balance:.2f} below minimum "
-                    f"${cfg.MIN_BALANCE:.2f}. Waiting for funds..."
+        if self.state == self.STATES["WAITING_FOR_FUNDS"]:
+            if balance >= cfg.MIN_BALANCE:
+                self.logger.info(
+                    f"Deposit detected: balance ${balance:.2f} meets minimum "
+                    f"${cfg.MIN_BALANCE:.2f}. Resuming trading."
                 )
-                self.state = self.STATES["WAITING_FOR_FUNDS"]
+                self.state = self.STATES["IDLE"]
                 for sym in self.symbols:
                     sym_positions = [p for p in pnl_data.get("positions", []) if p.get("_symbol_code") == sym]
-                    if sym_positions:
-                        self._symbol_states[sym] = self.STATES["IN_TRADE"]
-                    else:
-                        self._symbol_states[sym] = self.STATES["WAITING_FOR_FUNDS"]
+                    self._symbol_states[sym] = self.STATES["IN_TRADE"] if sym_positions else self.STATES["IDLE"]
+                self._write_state()
+            elif not has_open:
+                self._log_low_balance(balance)
+                self.state = self.STATES["WAITING_FOR_FUNDS"]
+                for sym in self.symbols:
+                    self._symbol_states[sym] = self.STATES["WAITING_FOR_FUNDS"]
+                self._write_state()
                 return
+        elif self.state != self.STATES["IN_TRADE"] and balance < cfg.MIN_BALANCE:
+            self._log_low_balance(balance, force=True)
+            self.state = self.STATES["WAITING_FOR_FUNDS"]
+            for sym in self.symbols:
+                sym_positions = [p for p in pnl_data.get("positions", []) if p.get("_symbol_code") == sym]
+                if sym_positions:
+                    self._symbol_states[sym] = self.STATES["IN_TRADE"]
+                else:
+                    self._symbol_states[sym] = self.STATES["WAITING_FOR_FUNDS"]
+            self._write_state()
+            return
 
         await self._update_news_state()
 

@@ -17,7 +17,7 @@ from pydantic import BaseModel, field_validator
 import uvicorn
 
 from app.bot import Bot
-from app.bot_pool import BotPool
+from app.bot_pool import BotPool, account_key, billing_identifier
 from app.auth_failures import (
     clear_auth_failures,
     is_auth_dropped,
@@ -87,6 +87,11 @@ class AddAccountRequest(BaseModel):
             raise ValueError("Password is too short.")
         return v
 
+class SwitchModeRequest(BaseModel):
+    demo: bool
+    identifier: Optional[str] = None
+
+
 class VerifyCredentialsRequest(BaseModel):
     api_key: str
     identifier: str
@@ -132,6 +137,95 @@ def _pick_account(dev: Optional[Dict], identifier: str = None, prefer_demo: Opti
         if a.get("active"):
             return a
     return accts[0]
+
+
+def _acct_key(acct: Optional[Dict]) -> str:
+    if not acct:
+        return "unknown"
+    return account_key(str(acct.get("identifier") or ""), bool(acct.get("demo", True)))
+
+
+def _clear_mode_session(ident: str, demo: bool) -> None:
+    if bot_pool is not None:
+        bot_pool.clear_session(account_key(ident, demo))
+
+
+def _validate_capital_credentials(api_key: str, ident: str, password: str, demo: bool):
+    import requests
+    base = ("https://demo-api-capital.backend-capital.com" if demo
+            else "https://api-capital.backend-capital.com")
+    headers = {"X-CAP-API-KEY": api_key, "Content-Type": "application/json"}
+    body = {"identifier": ident, "password": password, "encryptedPassword": False}
+    r = requests.post(f"{base}/api/v1/session", headers=headers, json=body, timeout=8)
+    if not r.ok:
+        msg = ""
+        code = ""
+        try:
+            payload = r.json() if r.content else {}
+            code = str(payload.get("errorCode") or "").strip().lower()
+            msg = str(payload.get("error") or payload.get("message") or "").strip()
+        except Exception:
+            msg = (r.text or "").strip()[:200]
+        if code in {"error.invalid.api.key", "error.invalid.details", "error.null.api.key"}:
+            return False, INVALID_CREDENTIALS_MESSAGE, None
+        if code == "error.security.api-key-disabled":
+            return False, "Capital.com API key is disabled. Enable it in Capital.com settings and try again.", None
+        if code == "error.security.api-key-invalid":
+            return False, INVALID_CREDENTIALS_MESSAGE, None
+        if r.status_code in (401, 403):
+            return False, INVALID_CREDENTIALS_MESSAGE, None
+        detail = code or (msg[:80] if msg else f"HTTP {r.status_code}")
+        return False, f"Capital.com could not validate these credentials. Please try again. ({detail})", None
+    cst = r.headers.get("CST")
+    token = r.headers.get("X-SECURITY-TOKEN")
+    payload = r.json() if r.content else {}
+    cid = str(payload.get("clientId") or "").strip() or None
+    if not cid and cst and token:
+        try:
+            rs = requests.get(
+                f"{base}/api/v1/session",
+                headers={"CST": cst, "X-SECURITY-TOKEN": token},
+                timeout=8,
+            )
+            if rs.ok:
+                sd = rs.json() or {}
+                cid = str(sd.get("clientId") or "").strip() or None
+        except Exception:
+            pass
+    return True, "", cid
+
+
+_live_notice_sent: Dict[str, str] = {}
+
+
+async def _push_live_subscription_notice(ident: str, sub: Dict) -> None:
+    if bot_pool is None or not ident:
+        return
+    bot_key = account_key(ident, False)
+    key = "trial" if sub.get("trial_active") else ("subscription" if sub.get("subscribed") else "due")
+    if sub.get("due_amount", 0) > 0 and not sub.get("can_trade", True):
+        key = "payment_due"
+    signature = f"{key}|{sub.get('days_remaining', 0)}|{round(sub.get('due_amount', 0) or 0, 2)}"
+    if _live_notice_sent.get(ident) == signature:
+        return
+    _live_notice_sent[ident] = signature
+    if key == "trial":
+        dr = sub.get("days_remaining", 0)
+        used = sub.get("trial_trade_days_used", 0)
+        required = sub.get("trial_trade_days_required", 30)
+        msg = f"Live trial active — {dr} day(s) left ({used}/{required} trading days)."
+        bot_pool.add_log_once(bot_key, msg, "INFO")
+        await create_notification(ident, "live_trial_active", "Live trial active", msg, {"mode": "live", "days_remaining": dr})
+    elif key == "subscription":
+        dr = sub.get("days_remaining", 0)
+        msg = f"Subscription cycle active — {dr} day(s) left. 15% fee on net profit."
+        bot_pool.add_log_once(bot_key, msg, "INFO")
+        await create_notification(ident, "subscription_active", "Subscription active", msg, {"mode": "live", "days_remaining": dr})
+    elif key == "payment_due":
+        due = sub.get("due_amount", 0) or 0
+        msg = f"Payment due: ${due:.2f}. Settle on the Subscription page to resume trading."
+        bot_pool.add_log_once(bot_key, msg, "WARNING")
+        await create_notification(ident, "billing_payment_due", "Payment due", msg, {"mode": "live", "amount_due": due})
 
 
 # ── Polling rate limiter ──────────────────────────────────────────────
@@ -460,10 +554,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         # stopped manually was deactivated (active=0) and must stay stopped.
         if not bot_pool:
             return
-        if bot_pool.is_running(identifier):
-            return
         acct = await get_account_by_identifier(identifier)
         if not acct or not acct.get("active"):
+            return
+        bot_key = _acct_key(acct)
+        if bot_pool.is_running(bot_key):
             return
         await bot_pool.start(
             identifier=acct["identifier"],
@@ -526,6 +621,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         ident = str(acct.get("identifier") or "").strip().lower()
         if not ident:
             return out
+        bot_key = account_key(ident, bool(acct.get("demo", True)))
         if not bool(acct.get("active", False)):
             return out
         if is_auth_dropped(ident):
@@ -533,7 +629,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             out["error_code"] = "auth_dropped"
             out["error"] = RESTORE_INVALID_CREDENTIALS_MESSAGE
             return out
-        if await asyncio.to_thread(bot_pool.is_running, ident):
+        if await asyncio.to_thread(bot_pool.is_running, bot_key):
             out["already_running"] = True
             return out
         result = await asyncio.to_thread(
@@ -551,13 +647,13 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             if not bool(acct.get("demo", True)):
                 try:
                     bal = 0.0
-                    state_data = await asyncio.to_thread(bot_pool.get_state, ident)
+                    state_data = await asyncio.to_thread(bot_pool.get_state, bot_key)
                     if state_data and state_data.get("account") and not state_data["account"].get("error"):
                         bal = float(state_data["account"].get("balance", 0) or 0)
                     await start_trial(ident, bal)
                 except Exception as e:
                     logger.warning("Auto-start trial sync failed for %s: %s", ident, e)
-            bot_pool.add_log(ident, "Account restored and auto-started.", "INFO")
+            bot_pool.add_log(bot_key, "Account restored and auto-started.", "INFO")
         else:
             error_text = str(result.get("error") or "")
             lowered = error_text.lower()
@@ -568,11 +664,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 auth_state = record_auth_failure(ident)
                 out["error_code"] = "auth_dropped" if auth_state.get("dropped") else "invalid_credentials"
                 out["error"] = RESTORE_INVALID_CREDENTIALS_MESSAGE
-                bot_pool.add_log(ident, RESTORE_INVALID_CREDENTIALS_MESSAGE, "ERROR")
+                bot_pool.add_log(bot_key, RESTORE_INVALID_CREDENTIALS_MESSAGE, "ERROR")
             else:
                 out["error_code"] = "start_failed"
                 out["error"] = BOT_START_ERROR_MESSAGE
-                bot_pool.add_log(ident, BOT_START_ERROR_MESSAGE, "ERROR")
+                bot_pool.add_log(bot_key, BOT_START_ERROR_MESSAGE, "ERROR")
             logger.warning("Auto-start after restore failed for %s: %s", ident, error_text)
         return out
 
@@ -626,50 +722,17 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return _no_db()
         did = device_id or "unknown"
         ident = data.identifier
+        if bot_pool:
+            running = await asyncio.to_thread(bot_pool.list)
+            for item in running:
+                if billing_identifier(str(item.get("identifier") or "")) == ident.lower():
+                    return JSONResponse(status_code=409, content={
+                        "error": "Stop the bot and close all positions before editing account credentials.",
+                        "action_required": "stop_bot",
+                    })
 
         def _validate_creds():
-            import requests
-            base = ("https://demo-api-capital.backend-capital.com" if data.demo
-                    else "https://api-capital.backend-capital.com")
-            headers = {"X-CAP-API-KEY": data.api_key, "Content-Type": "application/json"}
-            body = {"identifier": ident, "password": data.password, "encryptedPassword": False}
-            r = requests.post(f"{base}/api/v1/session", headers=headers, json=body, timeout=8)
-            if not r.ok:
-                msg = ""
-                code = ""
-                try:
-                    payload = r.json() if r.content else {}
-                    code = str(payload.get("errorCode") or "").strip().lower()
-                    msg = str(payload.get("error") or payload.get("message") or "").strip()
-                except Exception:
-                    msg = (r.text or "").strip()[:200]
-                if code in {"error.invalid.api.key", "error.invalid.details", "error.null.api.key"}:
-                    return False, INVALID_CREDENTIALS_MESSAGE, None
-                if code == "error.security.api-key-disabled":
-                    return False, "Capital.com API key is disabled. Enable it in Capital.com settings and try again.", None
-                if code == "error.security.api-key-invalid":
-                    return False, INVALID_CREDENTIALS_MESSAGE, None
-                if r.status_code in (401, 403):
-                    return False, INVALID_CREDENTIALS_MESSAGE, None
-                detail = code or (msg[:80] if msg else f"HTTP {r.status_code}")
-                return False, f"Capital.com could not validate these credentials. Please try again. ({detail})", None
-            cst = r.headers.get("CST")
-            token = r.headers.get("X-SECURITY-TOKEN")
-            payload = r.json() if r.content else {}
-            cid = str(payload.get("clientId") or "").strip() or None
-            if not cid and cst and token:
-                try:
-                    rs = requests.get(
-                        f"{base}/api/v1/session",
-                        headers={"CST": cst, "X-SECURITY-TOKEN": token},
-                        timeout=8,
-                    )
-                    if rs.ok:
-                        sd = rs.json() or {}
-                        cid = str(sd.get("clientId") or "").strip() or None
-                except Exception:
-                    pass
-            return True, "", cid
+            return _validate_capital_credentials(data.api_key, ident, data.password, bool(data.demo))
 
         try:
             ok, err_msg, customer_id = await asyncio.wait_for(asyncio.to_thread(_validate_creds), timeout=18)
@@ -729,6 +792,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             merged = bool(canonical_ident and canonical_ident != norm_ident)
             save_ident = canonical_ident if merged else norm_ident
             existing = current or (canonical if canonical and str(canonical.get("device_id")) == did else None)
+            prev_demo = bool(existing.get("demo", True)) if existing else bool(data.demo)
+            mode_switched = prev_demo != bool(data.demo)
             notice = None
 
             t = time.monotonic()
@@ -797,43 +862,116 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     f"An account already exists with the email {save_ident}. "
                     "Logging in with your updated API key and password."
                 )
-            if bot_pool and existing:
-                prev_type = "demo" if existing.get("demo", True) else "live"
-                new_type = "demo" if data.demo else "live"
-                if prev_type != new_type:
-                    bot_pool.add_log(save_ident, f"Account switched from {prev_type} to {new_type}.", "INFO")
-            return existing, merged, notice, save_ident
+            return existing, merged, notice, save_ident, mode_switched
 
         try:
-            existing, merged, notice, ident = await asyncio.wait_for(_save_account(), timeout=35)
+            existing, merged, notice, ident, mode_switched = await asyncio.wait_for(_save_account(), timeout=35)
         except Exception:
             logger.exception("Account save failed for %s after validation", ident)
             return JSONResponse(status_code=503, content={
                 "error": "Credentials verified, but account could not be saved right now. Please try again.",
             })
 
-        should_auto_start = bool(existing and existing.get("active") and bot_pool and not bot_pool.is_running(ident))
-        if should_auto_start:
-            async def _auto_start_prev():
-                try:
-                    bot_pool.add_log(ident, "Account was previously active - auto-starting...", "INFO")
-                    await asyncio.to_thread(
-                        bot_pool.start,
-                        identifier=ident, api_key=data.api_key,
-                        password=data.password, demo=bool(data.demo),
-                        skip_validation=True,
-                    )
-                    await set_account_active(ident, True)
-                except Exception as e:
-                    logger.warning("Auto-start previous account failed for %s: %s", ident, e)
-            _fire_async(_auto_start_prev())
+        bot_key = account_key(ident, bool(data.demo))
+        if mode_switched and bot_pool:
+            old_key = account_key(ident, not bool(data.demo))
+            if await asyncio.to_thread(bot_pool.is_running, old_key):
+                await asyncio.to_thread(bot_pool.stop, old_key, False)
+            _clear_mode_session(ident, not bool(data.demo))
+            _clear_mode_session(ident, bool(data.demo))
+            _invalidate_poll_cache(did)
+            prev_type = "demo" if not data.demo else "live"
+            new_type = "demo" if data.demo else "live"
+            bot_pool.add_log(bot_key, f"Account switched from {prev_type} to {new_type}. Fresh {new_type} session loaded.", "INFO")
+            if not data.demo:
+                await create_notification(
+                    ident, "live_account_active", "Live account active",
+                    f"Your {new_type} account is connected. Trial/limits and fee tracking now apply.",
+                    {"mode": "live"},
+                )
+
+        if mode_switched and bot_pool and bool(existing and existing.get("active")):
+            await set_account_active(ident, False)
         return {
             "success": True,
-            "auto_started": should_auto_start,
-            "already_running": bool(bot_pool and bot_pool.is_running(ident)),
+            "auto_started": False,
+            "already_running": bool(bot_pool and bot_pool.is_running(bot_key)),
             "merged": merged,
             "canonical_identifier": ident if merged else None,
             "notice": notice,
+            "mode_switched": mode_switched,
+            "demo": bool(data.demo),
+        }
+
+    @app.post("/api/device/account/mode")
+    async def device_switch_mode(data: SwitchModeRequest, device_id: str = Header(None, alias="X-Device-Id")):
+        if not _db_ok():
+            return _no_db()
+        did = device_id or "unknown"
+        rows = await db_mod.fetch_all(
+            """SELECT device_id, identifier, api_key, password, demo, active, client_id
+             FROM accounts
+             WHERE device_id = :did AND (:id IS NULL OR identifier = :id)
+             ORDER BY active DESC, identifier ASC""",
+            {"did": did, "id": (data.identifier or "").strip().lower() or None},
+        )
+        acct = dict(rows[0]) if rows else None
+        if acct is None:
+            return JSONResponse(status_code=404, content={"error": "No saved account on this device."})
+        ident = str(acct.get("identifier") or "").strip().lower()
+        api_key = str(acct.get("api_key") or "").strip()
+        password = str(acct.get("password") or "").strip()
+        demo = bool(data.demo)
+        prev_demo = bool(acct.get("demo", True))
+        mode_switched = prev_demo != demo
+        if bot_pool:
+            running = await asyncio.to_thread(bot_pool.list)
+            for item in running:
+                if billing_identifier(str(item.get("identifier") or "")) == ident:
+                    return JSONResponse(status_code=409, content={
+                        "error": "Stop the bot and close all positions before switching account mode.",
+                        "action_required": "stop_bot",
+                    })
+        try:
+            ok, err_msg, _ = await asyncio.wait_for(
+                asyncio.to_thread(_validate_capital_credentials, api_key, ident, password, demo),
+                timeout=18,
+            )
+        except asyncio.TimeoutError:
+            return JSONResponse(status_code=400, content={"error": "Capital.com did not respond in time. Please try again."})
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": "Could not verify Capital.com credentials. Please try again."})
+        if not ok:
+            status = 401 if err_msg == INVALID_CREDENTIALS_MESSAGE or "Invalid credentials" in err_msg or "API key is disabled" in err_msg else 400
+            return JSONResponse(status_code=status, content={"error": err_msg or INVALID_CREDENTIALS_MESSAGE})
+        if mode_switched:
+            await db_mod.execute(
+                "UPDATE accounts SET demo = :dm, active = 0 WHERE device_id = :did AND identifier = :id",
+                {"dm": int(demo), "did": did, "id": ident},
+            )
+        bot_key = account_key(ident, demo)
+        if bot_pool:
+            old_key = account_key(ident, not demo)
+            _clear_mode_session(ident, not demo)
+            _clear_mode_session(ident, demo)
+            prev_type = "demo" if not demo else "live"
+            new_type = "demo" if demo else "live"
+            bot_pool.add_log(bot_key, f"Account switched from {prev_type} to {new_type}. Fresh {new_type} session loaded.", "INFO")
+            if not demo:
+                await create_notification(
+                    ident, "live_account_active", "Live account active",
+                    "Your live account is connected. Trial/limits and fee tracking now apply.",
+                    {"mode": "live"},
+                )
+        _invalidate_device_cache(did)
+        _invalidate_poll_cache(did)
+        return {
+            "success": True,
+            "demo": demo,
+            "mode_switched": mode_switched,
+            "identifier": ident,
+            "auto_started": False,
+            "already_running": False,
         }
 
     @app.delete("/api/device/accounts/{identifier}")
@@ -951,9 +1089,10 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return JSONResponse(status_code=400, content={"error": "No accounts saved"})
         acct = _pick_account(dev)
         ident = str(acct.get("identifier") or "")
-        demo = acct.get("demo", True)
+        demo = bool(acct.get("demo", True))
+        bot_key = _acct_key(acct)
 
-        if await asyncio.to_thread(bot_pool.is_running, ident):
+        if await asyncio.to_thread(bot_pool.is_running, bot_key):
             await set_account_active(ident, True)
             return {"message": "Bot already running for this account", "already_running": True}
 
@@ -964,7 +1103,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             })
 
         if not demo:
-            state_data = await asyncio.to_thread(bot_pool.get_state, ident)
+            state_data = await asyncio.to_thread(bot_pool.get_state, bot_key)
             bal = 0.0
             if state_data and state_data.get("account") and not state_data["account"].get("error"):
                 bal = state_data["account"].get("balance", 0)
@@ -975,6 +1114,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     "subscription": sub,
                 })
 
+        _clear_mode_session(ident, demo)
         result = await asyncio.to_thread(
             bot_pool.start,
             identifier=ident,
@@ -1002,22 +1142,14 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                         tc.shutdown()
                         return 0.0
                     bal = await asyncio.to_thread(_fetch_balance)
-                    trial_created = await start_trial(ident, bal)
+                    await start_trial(ident, bal)
                     sub = await get_subscription(ident, bal, demo=demo)
-                    if trial_created and sub.get("trial_end"):
+                    if sub.get("trial_active") and sub.get("trial_end"):
                         _fire_async(email_service.email_billing_welcome(ident, sub.get("trial_end") or ""))
-                    dr = sub.get("days_remaining", 30)
-                    bot_pool.add_log(ident, f"Live bot started. Trial active: {dr} day(s) remaining.", "INFO")
-                    if dr <= 3:
-                        bot_pool.add_log(ident, f"Trial ending soon ({dr} day(s)). Subscribe to keep trading.", "WARNING")
-                    current_profit = sub.get("current_month_profit", 0)
-                    current_fee = sub.get("current_month_fee", 0)
-                    if current_fee > 0:
-                        bot_pool.add_log(ident, f"Monthly profit: ${current_profit:.2f}. Fee due: ${current_fee:.2f}.", "INFO")
+                    _push_live_subscription_notice(ident, sub)
                 _fire_async(_post_start_live())
             else:
-                bot_pool.add_log(ident, "Demo bot started. Unlimited free usage.", "INFO")
-            bot_pool.add_log(ident, "Credentials connected successfully.", "INFO")
+                bot_pool.add_log(bot_key, "Demo bot started. Unlimited free usage.", "INFO")
             _invalidate_poll_cache(did)
             return {"message": "Bot started"}
         return JSONResponse(status_code=400, content=result)
@@ -1037,17 +1169,22 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return {"message": "No accounts to stop"}
         acct = _pick_account(dev)
         ident = str(acct.get("identifier") or "")
-        open_positions = await asyncio.to_thread(bot_pool.open_count, ident)
-        if open_positions > 0:
+        bot_key = _acct_key(acct)
+        open_positions = await asyncio.to_thread(bot_pool.open_count, bot_key)
+        state_data = await asyncio.to_thread(bot_pool.get_state, bot_key)
+        state_name = str((state_data or {}).get("state") or "").upper()
+        idle_states = {"IDLE", "WAITING_FOR_FUNDS", ""}
+        if open_positions > 0 and state_name not in idle_states:
             return JSONResponse(status_code=409, content={
-                "error": f"Close all {open_positions} open position(s) before stopping the bot.",
+                "error": f"Close all {open_positions} open position(s) or wait until the bot is idle before stopping it.",
                 "open_count": open_positions,
+                "state": state_name,
                 "action_required": "close_all",
             })
-        result = await asyncio.to_thread(bot_pool.stop, ident)
+        result = await asyncio.to_thread(bot_pool.stop, bot_key)
         if result["success"]:
             await set_account_active(ident, False)
-            bot_pool.add_log(ident, "Bot stopped.", "WARNING")
+            bot_pool.add_log(bot_key, "Bot stopped.", "WARNING")
             _invalidate_poll_cache(did)
         return result
 
@@ -1068,11 +1205,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not accounts:
             return {"running": False, "state": None}
         acct = _pick_account(dev)
-        ident = str(acct.get("identifier") or "")
-        state = await asyncio.to_thread(bot_pool.get_state, ident)
+        bot_key = _acct_key(acct)
+        state = await asyncio.to_thread(bot_pool.get_state, bot_key)
         if state is None:
             return {"running": False, "state": None}
-        running = await asyncio.to_thread(bot_pool.is_running, ident) or False
+        running = await asyncio.to_thread(bot_pool.is_running, bot_key) or False
         result = {**state, "running": running}
         _poll_store(_poll_rate_key(request, device_id), result)
         return result
@@ -1094,8 +1231,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not accounts:
             return {"logs": []}
         acct = _pick_account(dev)
-        ident = str(acct.get("identifier") or "")
-        logs = bot_pool.get_logs(ident)
+        logs = bot_pool.get_logs(_acct_key(acct))
         result = {"logs": logs}
         _poll_store(_poll_rate_key(request, device_id), result)
         return result
@@ -1110,22 +1246,31 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not dev or not dev.get("accounts"):
             return {"connected": False, "connecting": False, "error": "No account configured", "broker": "Capital.com"}
         acct = _pick_account(dev)
-        ident = str((acct or {}).get("identifier") or "")
-        running = await asyncio.to_thread(bot_pool.is_running, ident)
+        bot_key = _acct_key(acct)
+        running = await asyncio.to_thread(bot_pool.is_running, bot_key)
         if not running:
-            return {"connected": False, "connecting": False, "error": None, "broker": "Capital.com"}
-        state = await asyncio.to_thread(bot_pool.get_state, ident)
+            return {"connected": False, "connecting": False, "waiting_for_funds": False, "error": None, "broker": "Capital.com"}
+        state = await asyncio.to_thread(bot_pool.get_state, bot_key)
         if state is None:
-            return {"connected": False, "connecting": True, "error": None, "broker": "Capital.com"}
+            return {"connected": False, "connecting": True, "waiting_for_funds": False, "error": None, "broker": "Capital.com"}
         account = state.get("account") or {}
         has_error = account.get("error") is not None
         bot_data = state.get("bot") or {}
         bot_state = bot_data.get("state", "")
         if has_error:
-            return {"connected": False, "connecting": False, "error": account.get("error", "Connection lost"), "broker": "Capital.com"}
+            return {"connected": False, "connecting": False, "waiting_for_funds": False, "error": account.get("error", "Connection lost"), "broker": "Capital.com"}
         if bot_state in ("STOPPED",):
-            return {"connected": False, "connecting": False, "error": "Bot stopped", "broker": "Capital.com"}
-        return {"connected": True, "connecting": False, "error": None, "broker": "Capital.com"}
+            return {"connected": False, "connecting": False, "waiting_for_funds": False, "error": "Bot stopped", "broker": "Capital.com"}
+        return {
+            "connected": True,
+            "connecting": False,
+            "waiting_for_funds": bot_state == "WAITING_FOR_FUNDS",
+            "balance": account.get("balance", 0),
+            "min_balance": cfg.MIN_BALANCE,
+            "demo": bool(bot_data.get("is_demo", acct.get("demo", True))),
+            "error": None,
+            "broker": "Capital.com",
+        }
 
     # ── Device Bot Config ───────────────────────────────────────
     @app.get("/api/device/bot/config")
@@ -1133,9 +1278,9 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         did = device_id or "unknown"
         dev = await get_device(did)
         acct = _pick_account(dev)
-        ident = str((acct or {}).get("identifier") or "") if dev and dev.get("accounts") else None
-        if ident and bot_pool and bot_pool.is_running(ident):
-            bot_config = bot_pool.get_bot_config(ident)
+        bot_key = _acct_key(acct) if dev and dev.get("accounts") and acct else None
+        if bot_key and bot_pool and bot_pool.is_running(bot_key):
+            bot_config = bot_pool.get_bot_config(bot_key)
             if bot_config:
                 return bot_config
         return {
@@ -1155,7 +1300,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not dev or not dev.get("accounts"):
             return JSONResponse(status_code=400, content={"error": "No accounts"})
         acct = _pick_account(dev)
-        ident = str((acct or {}).get("identifier") or "")
+        bot_key = _acct_key(acct)
         # Normalize env-var style keys to the format update_settings expects
         KEY_MAP = {
             "LOT_MULTIPLIER": "lot_multiplier",
@@ -1168,10 +1313,10 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 normalized[target] = float(v)
             except (ValueError, TypeError):
                 normalized[target] = v
-        if bot_pool.is_running(ident):
-            bot_pool.update_settings(ident, normalized)
+        if bot_pool.is_running(bot_key):
+            bot_pool.update_settings(bot_key, normalized)
         else:
-            bot_pool.add_log(ident, "Config saved (bot not running, settings will apply on next start)", "INFO")
+            bot_pool.add_log(bot_key, "Config saved (bot not running, settings will apply on next start)", "INFO")
         return {"success": True, "message": "Config updated"}
 
     # ── Device Bot Trades ───────────────────────────────────────
@@ -1195,8 +1340,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not dev or not dev.get("accounts"):
             return {"trades": []}
         acct = _pick_account(dev)
-        ident = str((acct or {}).get("identifier") or "")
-        state = bot_pool.get_state(ident)
+        hist_ident = _acct_key(acct)
+        state = bot_pool.get_state(hist_ident)
         trades = []
         closed = []
         if state and state.get("bot"):
@@ -1231,7 +1376,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             try:
                 sql = """SELECT ticket,symbol,direction,volume,entry_price,exit_price,profit,swap,opened_at,closed_at,exit_reason,score,balance
                        FROM trade_history WHERE identifier = :id"""
-                params = {"id": ident}
+                params = {"id": hist_ident}
                 if since:
                     sql += " AND closed_at > :since"
                     params["since"] = since
@@ -1385,8 +1530,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not dev or not dev.get("accounts"):
             return {"trades": 0}
         acct = _pick_account(dev)
-        ident = str((acct or {}).get("identifier") or "")
-        state = bot_pool.get_state(ident) or {}
+        hist_ident = _acct_key(acct)
+        state = bot_pool.get_state(hist_ident) or {}
         bot_data = state.get("bot") or {}
         account = state.get("account") or {}
         balance = account.get("balance", 0) or 0
@@ -1397,7 +1542,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             rows = await db_mod.fetch_all(
                 """SELECT ticket,symbol,direction,volume,entry_price,exit_price,profit,swap,opened_at,closed_at,exit_reason,score,balance
                    FROM trade_history WHERE identifier = :id ORDER BY closed_at ASC LIMIT 10000""",
-                {"id": ident},
+                {"id": hist_ident},
             )
             by_key = {}
             for r in rows or []:
@@ -1526,8 +1671,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not dev or not dev.get("accounts"):
             return {"points": []}
         acct = _pick_account(dev)
-        ident = str((acct or {}).get("identifier") or "")
-        state = bot_pool.get_state(ident) or {}
+        hist_ident = _acct_key(acct)
+        state = bot_pool.get_state(hist_ident) or {}
         bot_data = (state.get("bot") or {}) if isinstance(state, dict) else {}
         account = (state.get("account") or {}) if isinstance(state, dict) else {}
         starting = bot_data.get("starting_balance", 0) or 0
@@ -1538,7 +1683,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         try:
             snap_rows = await db_mod.fetch_all(
                 "SELECT ts,balance,equity FROM equity_snapshots WHERE identifier = :id ORDER BY ts ASC",
-                {"id": ident},
+                {"id": hist_ident},
             ) or []
         except Exception:
             snap_rows = []
@@ -1619,7 +1764,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         try:
             rows = await db_mod.fetch_all(
                 "SELECT ticket,profit,closed_at,balance FROM trade_history WHERE identifier = :id ORDER BY closed_at ASC LIMIT 5000",
-                {"id": ident},
+                {"id": hist_ident},
             ) or []
             by_key = {str(t.get('ticket')) + '|' + str(t.get('closed_at')): t for t in closed}
             for r in rows:
@@ -1714,8 +1859,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not dev or not dev.get("accounts"):
             return JSONResponse(status_code=400, content={"error": "No accounts"})
         acct = _pick_account(dev)
-        ident = str((acct or {}).get("identifier") or "")
-        count = await bot_pool.emergency_close(ident)
+        count = await bot_pool.emergency_close(_acct_key(acct))
         return {"message": f"Closed {count} position(s)", "closed_count": count}
 
     @app.get("/api/device/subscription")
@@ -1728,53 +1872,22 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return {"error": "No accounts", "trial_active": False, "can_trade": True, "demo": True, "is_new": True}
         acct = _pick_account(dev)
         ident = acct["identifier"]
-        demo = acct.get("demo", True)
+        demo = bool(acct.get("demo", True))
+        bot_key = _acct_key(acct)
         bal = 0.0
         if bot_pool:
-            state = bot_pool.get_state(ident)
+            state = bot_pool.get_state(bot_key)
             if state and state.get("account") and not state["account"].get("error"):
                 bal = state["account"].get("balance", 0)
         sub = await get_subscription(ident, bal, demo=demo)
-        sub["demo"] = bool(demo)
-        if bot_pool and not demo:
-            if not sub.get("can_trade") and sub.get("trial_end"):
-                bot_pool.add_log_once(ident, "Trial ended. Subscription required to continue trading.", "WARNING")
-            elif sub.get("trial_active"):
-                dr = sub.get("days_remaining", 0)
-                if dr == 1:
-                    bot_pool.add_log_once(ident, "Trial ends tomorrow! Subscribe to continue.", "WARNING")
-                elif 2 <= dr <= 3:
-                    bot_pool.add_log(ident, f"Trial ending in {dr} day(s). Please subscribe.", "WARNING")
+        sub["demo"] = demo
+        if not demo:
+            await _push_live_subscription_notice(ident, sub)
         return sub
 
     @app.post("/api/device/subscription/check")
     async def device_subscription_check(device_id: str = Header(None, alias="X-Device-Id")):
-        if not _db_ok():
-            return _no_db()
-        did = device_id or "unknown"
-        dev = await get_device(did)
-        if not dev or not dev.get("accounts"):
-            return {"error": "No accounts", "trial_active": False, "can_trade": True, "demo": True, "is_new": True}
-        acct = _pick_account(dev)
-        ident = acct["identifier"]
-        demo = acct.get("demo", True)
-        bal = 0.0
-        if bot_pool:
-            state = bot_pool.get_state(ident)
-            if state and state.get("account") and not state["account"].get("error"):
-                bal = state["account"].get("balance", 0)
-        sub = await get_subscription(ident, bal, demo=demo)
-        sub["demo"] = bool(demo)
-        if bot_pool and not demo:
-            if not sub.get("can_trade") and sub.get("trial_end"):
-                bot_pool.add_log_once(ident, "Trial ended. Subscription required to continue trading.", "WARNING")
-            elif sub.get("trial_active"):
-                dr = sub.get("days_remaining", 0)
-                if dr == 1:
-                    bot_pool.add_log_once(ident, "Trial ends tomorrow! Subscribe to continue.", "WARNING")
-                elif 2 <= dr <= 3:
-                    bot_pool.add_log_once(ident, f"Trial ending in {dr} day(s). Please subscribe.", "WARNING")
-        return sub
+        return await device_subscription(None, device_id=device_id)
 
     # ── Paystack Payment ─────────────────────────────────────────
     @app.post("/api/payment/initialize")
@@ -1787,25 +1900,31 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return JSONResponse(status_code=400, content={"error": "No accounts found"})
         acct = _pick_account(dev)
         ident = str((acct or {}).get("identifier") or "")
+        demo = bool(acct.get("demo", True))
+        if demo:
+            return JSONResponse(status_code=400, content={"error": "Demo accounts are free and unlimited"})
+        bot_key = _acct_key(acct)
         bal = 0.0
         if bot_pool:
-            state = bot_pool.get_state(ident)
+            state = bot_pool.get_state(bot_key)
             if state and state.get("account") and not state["account"].get("error"):
                 bal = state["account"].get("balance", 0)
         sub = await get_subscription(ident, bal, demo=demo)
-        due = sub.get("unpaid_fees", sub.get("due_amount", 0))
-        due_kobo = int(due * cfg.USD_TO_NGN_RATE * 100)
+        due = float(sub.get("unpaid_fees", 0) or 0) or float(sub.get("due_amount", 0) or 0)
+        if due <= 0:
+            return JSONResponse(status_code=400, content={"error": "No payment is due right now"})
+        due_kobo = int(round(due * cfg.USD_TO_NGN_RATE * 100))
         if due_kobo < 5000:
-            due_kobo = 5000  # Min 50 NGN
+            due_kobo = 5000
         if bot_pool:
-            bot_pool.add_log(ident, f"Initializing payment of ₦{due_kobo/100:.2f}...", "INFO")
+            bot_pool.add_log(bot_key, f"Initializing payment of ₦{due_kobo/100:.2f}...", "INFO")
         result = await initialize_payment(data.email, due_kobo, metadata={"identifier": ident}, channels=data.channels)
         if result is None:
             if bot_pool:
-                bot_pool.add_log(ident, "Payment gateway error", "ERROR")
+                bot_pool.add_log(bot_key, "Payment gateway error", "ERROR")
             return JSONResponse(status_code=500, content={"error": "Payment gateway error"})
         if bot_pool:
-            bot_pool.add_log(ident, "Payment link generated", "INFO")
+            bot_pool.add_log(bot_key, "Payment link generated", "INFO")
         return {
             "authorization_url": result.get("authorization_url"),
             "reference": result.get("reference"),
@@ -1824,8 +1943,9 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return {"message": "Already verified", "data": result}
         ident = result.get("identifier", "")
         amount = result.get("amount", 0)
-        if bot_pool:
-            bot_pool.add_log(ident, f"Payment of ₦{amount:.2f} verified. Subscription active for 30 more days.", "INFO")
+        if bot_pool and ident:
+            acct = await get_account_by_identifier(ident)
+            bot_pool.add_log(_acct_key(acct), f"Payment of ₦{amount:.2f} verified. Subscription active for 30 more days.", "INFO")
         await _restore_bot_after_payment(ident)
         return {"message": "Payment verified", "data": result}
 
