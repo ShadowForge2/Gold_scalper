@@ -4,7 +4,7 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, Dict, List
 
 import config as cfg
@@ -189,7 +189,7 @@ class BotPool:
                 if ident not in self._device_logs:
                     self._device_logs[ident] = []
                 self._device_logs[ident].append({
-                    "time": datetime.now().strftime("%H:%M:%S"),
+                    "time": datetime.now().isoformat(timespec="seconds"),
                     "message": message,
                     "level": level,
                 })
@@ -198,14 +198,16 @@ class BotPool:
 
     def get_logs(self, identifier: str, count: int = 50) -> List[Dict]:
         ident = _fmt_id(identifier)
+        cutoff = (datetime.now() - timedelta(hours=24)).isoformat(timespec="seconds")
         with self._lock:
             bot_logs = []
             bot = self._bots.get(ident)
             if bot:
-                bot_logs = bot.logger.logs[-count:]
+                bot_logs = bot.logger.logs
             dev_logs = self._device_logs.get(ident, [])
             merged = sorted(dev_logs + bot_logs, key=lambda e: e.get("time", ""))
-            return merged[-count:]
+            recent = [e for e in merged if str(e.get("time", "")) >= cutoff]
+            return recent[-count:]
 
     def list(self) -> List[Dict]:
         with self._lock:

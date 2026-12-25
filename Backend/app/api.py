@@ -1180,6 +1180,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         request: Request,
         device_id: str = Header(None, alias="X-Device-Id"),
         since: Optional[str] = Query(None),
+        before: Optional[str] = Query(None),
+        limit: int = Query(200, ge=1, le=1000),
     ):
         cached = await _poll_check(request, device_id)
         if cached is not None:
@@ -1204,25 +1206,26 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             signal = bot_data.get("signal", {}) or {}
             pm = bot_data.get("positions", {})
             positions = pm.get("positions", []) if isinstance(pm, dict) else []
-            for pos in positions:
-                time_val = pos.get("time", "")
-                if hasattr(time_val, "isoformat"):
-                    time_val = time_val.isoformat()
-                trades.append({
-                    "entry_time": time_val,
-                    "direction": pos.get("type", "BUY"),
-                    "lot": pos.get("volume", 0),
-                    "entry_price": pos.get("price_open", 0),
-                    "current_price": pos.get("price_current", 0),
-                    "exit_time": None,
-                    "exit_price": None,
-                    "pnl": pos.get("profit", 0),
-                    "ticket": pos.get("ticket", 0),
-                    "symbol": pos.get("symbol", ""),
-                    "score": signal.get("score", 0),
-                    "exit_reason": "",
-                    "balance": balance,
-                })
+            if not before:
+                for pos in positions:
+                    time_val = pos.get("time", "")
+                    if hasattr(time_val, "isoformat"):
+                        time_val = time_val.isoformat()
+                    trades.append({
+                        "entry_time": time_val,
+                        "direction": pos.get("type", "BUY"),
+                        "lot": pos.get("volume", 0),
+                        "entry_price": pos.get("price_open", 0),
+                        "current_price": pos.get("price_current", 0),
+                        "exit_time": None,
+                        "exit_price": None,
+                        "pnl": pos.get("profit", 0),
+                        "ticket": pos.get("ticket", 0),
+                        "symbol": pos.get("symbol", ""),
+                        "score": signal.get("score", 0),
+                        "exit_reason": "",
+                        "balance": balance,
+                    })
             closed = bot_data.get("closed_trades", []) or []
             # Merge persisted long-term history (survives restarts).
             try:
@@ -1232,7 +1235,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 if since:
                     sql += " AND closed_at > :since"
                     params["since"] = since
-                sql += " ORDER BY closed_at DESC LIMIT 1000"
+                if before:
+                    sql += " AND closed_at < :before"
+                    params["before"] = before
+                sql += " ORDER BY closed_at DESC LIMIT :lim"
+                params["lim"] = limit
                 rows = await db_mod.fetch_all(sql, params)
                 def _closed_ts(item):
                     return str(item.get("closed_at") or item.get("exit_time") or "")
@@ -1252,6 +1259,14 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     t for t in closed
                     if str(t.get("closed_at") or t.get("exit_time") or "") > since
                 ]
+            if before:
+                closed = [
+                    t for t in closed
+                    if 0 < len(str(t.get("closed_at") or t.get("exit_time") or "")) < before
+                ]
+            closed.sort(key=lambda t: str(t.get("closed_at") or t.get("exit_time") or ""), reverse=True)
+            if before:
+                closed = closed[:limit]
             for t in closed:
                 closed_at = t.get("closed_at") or t.get("exit_time") or ""
                 trades.append({
@@ -1269,11 +1284,15 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     "exit_reason": t.get("exit_reason", ""),
                     "balance": t.get("balance", 0),
                 })
-        cursor = since or ""
-        for t in closed:
-            ts = str(t.get("closed_at") or t.get("exit_time") or "")
-            if ts > cursor:
-                cursor = ts
+        if before:
+            ts_list = [str(t.get("closed_at") or t.get("exit_time") or "") for t in closed if t.get("closed_at") or t.get("exit_time")]
+            cursor = min(ts_list) if ts_list else before
+        else:
+            cursor = since or ""
+            for t in closed:
+                ts = str(t.get("closed_at") or t.get("exit_time") or "")
+                if ts > cursor:
+                    cursor = ts
         result = {"trades": trades, "cursor": cursor}
         _poll_store(_poll_rate_key(request, device_id), result)
         return result
@@ -1352,7 +1371,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
 
     # ── Device Bot Performance ──────────────────────────────────
     @app.get("/api/device/bot/performance")
-    async def device_bot_performance(request: Request, device_id: str = Header(None, alias="X-Device-Id")):
+    async def device_bot_performance(
+        request: Request,
+        period: str = Query("all"),
+        device_id: str = Header(None, alias="X-Device-Id"),
+    ):
         if not _db_ok():
             return _no_db()
         did = device_id or "unknown"
@@ -1369,48 +1392,105 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         balance = account.get("balance", 0) or 0
         starting = bot_data.get("starting_balance", 0) or 0
 
-        closed = bot_data.get("closed_trades", []) or []
+        closed = list(bot_data.get("closed_trades", []) or [])
+        try:
+            rows = await db_mod.fetch_all(
+                """SELECT ticket,symbol,direction,volume,entry_price,exit_price,profit,swap,opened_at,closed_at,exit_reason,score,balance
+                   FROM trade_history WHERE identifier = :id ORDER BY closed_at ASC LIMIT 10000""",
+                {"id": ident},
+            )
+            by_key = {}
+            for r in rows or []:
+                d = dict(r)
+                d.setdefault("type", d.get("direction"))
+                by_key[str(d.get("ticket")) + "|" + str(d.get("closed_at") or "")] = d
+            for t in closed:
+                key = str(t.get("ticket")) + "|" + str(t.get("closed_at") or t.get("exit_time") or "")
+                by_key[key] = t
+            closed = list(by_key.values())
+        except Exception:
+            pass
         if not closed:
-            try:
-                rows = await db_mod.fetch_all(
-                    """SELECT ticket,symbol,direction,volume,entry_price,exit_price,profit,swap,opened_at,closed_at,exit_reason,score,balance
-                       FROM trade_history WHERE identifier = :id ORDER BY closed_at ASC LIMIT 5000""",
-                    {"id": ident},
-                )
-                closed = [dict(r) for r in (rows or [])]
-            except Exception:
-                closed = []
-            if closed:
-                starting = float(closed[0].get("balance", 0) or 0) - float(closed[0].get("profit", 0) or 0)
-                if not balance:
-                    balance = float(closed[-1].get("balance", 0) or 0) or starting
-        if not closed:
-            return {"trades": 0}
-        wins = sum(1 for t in closed if (t.get("profit") or 0) > 0)
-        losses = sum(1 for t in closed if (t.get("profit") or 0) <= 0)
+            return {"trades": 0, "period": period}
+        sorted_all = sorted(closed, key=lambda t: str(t.get("closed_at") or t.get("exit_time") or ""))
+        if not balance:
+            balance = float(sorted_all[-1].get("balance", 0) or 0)
+        now = datetime.utcnow()
+        period = (period or "all").strip().lower()
+        deltas = {"24h": timedelta(hours=24), "7d": timedelta(days=7), "30d": timedelta(days=30), "90d": timedelta(days=90)}
+        from_dt = None
+        if period in deltas:
+            from_dt = now - deltas[period]
+        elif period == "ytd":
+            from_dt = datetime(now.year, 1, 1)
+        elif period != "all":
+            period = "all"
+        if from_dt is not None:
+            sorted_closed = [
+                t for t in sorted_all
+                if (_parse_dt(t.get("closed_at") or t.get("exit_time") or "") or now) >= from_dt
+            ]
+        else:
+            sorted_closed = sorted_all
+        if not sorted_closed:
+            return {
+                "trades": 0, "period": period,
+                "net_pnl": 0, "win_rate": 0, "profit_factor": 0,
+                "monthly": [], "daily": [],
+            }
+        wins = sum(1 for t in sorted_closed if (t.get("profit") or 0) > 0)
+        losses = sum(1 for t in sorted_closed if (t.get("profit") or 0) <= 0)
         total = wins + losses
-        gross_profit = sum(t.get("profit", 0) for t in closed if (t.get("profit") or 0) > 0)
-        gross_loss = abs(sum(t.get("profit", 0) for t in closed if (t.get("profit") or 0) < 0))
+        gross_profit = sum(t.get("profit", 0) for t in sorted_closed if (t.get("profit") or 0) > 0)
+        gross_loss = abs(sum(t.get("profit", 0) for t in sorted_closed if (t.get("profit") or 0) < 0))
         net_pnl = gross_profit - gross_loss
         win_rate = round(wins / total * 100, 1) if total > 0 else 0
         profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 0 else (round(gross_profit, 2) if gross_profit > 0 else 0)
         avg_win = round(gross_profit / wins, 2) if wins > 0 else 0
         avg_loss = round(gross_loss / losses, 2) if losses > 0 else 0
 
+        # Strip funding events out of the balance difference so a deposit does
+        # not read as profit (and is never charged the performance fee).
+        dep_from = from_dt or (datetime.utcnow() - timedelta(days=30))
+        if from_dt is None and sorted_all:
+            fd = _parse_dt(sorted_all[0].get("closed_at", ""))
+            if fd:
+                dep_from = fd
+        try:
+            net_dep = await _net_deposits_for(ident, dep_from, now)
+        except Exception:
+            net_dep = 0.0
+        if from_dt is not None:
+            lifetime_profit = sum(float(t.get("profit") or 0) for t in sorted_all)
+            dep_from_all = _parse_dt(sorted_all[0].get("closed_at") or "") or (now - timedelta(days=365))
+            try:
+                net_dep_all = await _net_deposits_for(ident, dep_from_all, now)
+            except Exception:
+                net_dep_all = net_dep
+            starting = balance - lifetime_profit - net_dep_all
+            first_period = sorted_closed[0]
+            if starting <= 0 and first_period.get("balance"):
+                starting = float(first_period.get("balance", 0) or 0) - float(first_period.get("profit", 0) or 0)
+            ending_balance = starting + net_pnl + net_dep
+        else:
+            starting = bot_data.get("starting_balance", 0) or 0
+            if not starting and sorted_all:
+                starting = float(sorted_all[0].get("balance", 0) or 0) - float(sorted_all[0].get("profit", 0) or 0)
+            ending_balance = balance
+
         max_dd = 0.0
-        sorted_closed = sorted(closed, key=lambda t: t.get("closed_at") or "") if closed else []
-        if closed:
-            running = starting
-            peak = starting
-            for t in sorted_closed:
-                running += t.get("profit", 0)
-                if running > peak:
-                    peak = running
-                dd = peak - running
-                if dd > max_dd:
-                    max_dd = dd
+        running = starting
+        peak = starting
+        for t in sorted_closed:
+            running += float(t.get("profit") or 0)
+            if running > peak:
+                peak = running
+            dd = peak - running
+            if dd > max_dd:
+                max_dd = dd
 
         result = {
+            "period": period,
             "trades": total,
             "wins": wins,
             "losses": losses,
@@ -1423,26 +1503,15 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             "avg_loss": avg_loss,
             "max_dd": round(max_dd, 2),
             "starting_balance": round(starting, 2),
-            "ending_balance": round(balance, 2),
+            "ending_balance": round(ending_balance, 2),
             "return_pct": round((net_pnl / starting * 100) if starting > 0 else 0, 2),
             "monthly": _monthly_breakdown(sorted_closed, starting),
             "daily": _daily_breakdown(sorted_closed),
         }
-        # Strip funding events out of the balance difference so a deposit does
-        # not read as profit (and is never charged the performance fee).
-        dep_from = datetime.utcnow() - timedelta(days=30)
-        if sorted_closed:
-            fd = _parse_dt(sorted_closed[0].get("closed_at", ""))
-            if fd:
-                dep_from = fd
-        try:
-            net_dep = await _net_deposits_for(ident, dep_from, datetime.utcnow())
-        except Exception:
-            net_dep = 0.0
         result["net_deposits"] = round(net_dep, 2)
         result["deposits"] = round(net_dep, 2) if net_dep > 0 else 0.0
         result["withdrawals"] = round(-net_dep, 2) if net_dep < 0 else 0.0
-        result["trading_pnl"] = round((balance - starting) - net_dep, 2)
+        result["trading_pnl"] = round(net_pnl if from_dt is not None else (balance - starting) - net_dep, 2)
         return result
 
     # ── Device Bot Equity Curve ─────────────────────────────────

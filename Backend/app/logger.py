@@ -20,7 +20,7 @@ class BotLogger:
     def _log(self, msg: str, level: str = "INFO"):
         getattr(self._logger, level.lower(), self._logger.info)(msg)
         self.logs.append({
-            "time": datetime.now().strftime("%H:%M:%S"),
+            "time": datetime.now().isoformat(timespec="seconds"),
             "message": msg,
             "level": level,
         })
