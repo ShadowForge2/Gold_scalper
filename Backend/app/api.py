@@ -1100,10 +1100,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return {"message": "Bot already running for this account", "already_running": True}
 
         if is_auth_dropped(ident):
-            return JSONResponse(status_code=401, content={
-                "error": RESTORE_INVALID_CREDENTIALS_MESSAGE,
-                "action_required": "check_credentials",
-            })
+            clear_auth_failures(ident)
 
         if not demo:
             state_data = await asyncio.to_thread(bot_pool.get_state, bot_key)
