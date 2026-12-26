@@ -70,10 +70,13 @@ class BotPool:
         if not skip_validation:
             temp = CapitalClient()
             ok = temp.initialize(api_key=api_key, identifier=identifier, password=password, demo=demo)
-            err_msg = temp.last_error()[1] if not ok else ""
+            err_msg = (temp.last_error()[1] or "") if not ok else ""
             temp.shutdown()
             if not ok:
-                return {"success": False, "error": "Invalid credentials. Update your API key and password."}
+                lowered = err_msg.lower()
+                if any(m in lowered for m in ("invalid api key", "invalid.details", "invalid_api_key", "api key is disabled", "incorrect", "wrong password", "authentication failed", "error.invalid", "null.api.key")):
+                    return {"success": False, "error": "Invalid credentials. Update your API key and password."}
+                return {"success": False, "error": "Could not connect to Capital.com. Please try again."}
 
         with self._lock:
             if ident in self._bots:
