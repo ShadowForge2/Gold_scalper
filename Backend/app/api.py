@@ -698,10 +698,15 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if acct is None:
             return {"ok": True, "restored": False, "account": None, "auto_started": False, "already_running": False}
 
-        start_state = await _auto_start_saved_account(acct)
         _invalidate_device_cache(did)
         _invalidate_poll_cache(did)
-        response = {"ok": True, "restored": True, "account": sanitize_account(acct), **start_state}
+        response = {
+            "ok": True,
+            "restored": True,
+            "account": sanitize_account(acct),
+            "auto_started": False,
+            "already_running": bool(bot_pool and await asyncio.to_thread(bot_pool.is_running, account_key(ident, bool(acct.get("demo", True))))),
+        }
         error_code = start_state.get("error_code")
         if error_code in ("invalid_credentials", "auth_dropped"):
             return JSONResponse(status_code=401, content={
@@ -812,6 +817,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 or generate_account_id()
             )
             active = int((current or canonical or {}).get("active", 0) or 0)
+            if mode_switched:
+                active = 0
             t = time.monotonic()
             await db_mod.execute(
                 """INSERT INTO accounts (device_id, api_key, identifier, password, demo,
@@ -821,11 +828,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                    DO UPDATE SET api_key = EXCLUDED.api_key,
                                  password = EXCLUDED.password,
                                  demo = EXCLUDED.demo,
-                                 active = CASE WHEN accounts.active = 1 THEN 1 ELSE EXCLUDED.active END,
+                                 active = CASE WHEN :mode_switched = 1 THEN 0 WHEN accounts.active = 1 THEN 1 ELSE EXCLUDED.active END,
                                  account_id = COALESCE(accounts.account_id, EXCLUDED.account_id),
-                                 client_id = COALESCE(EXCLUDED.client_id, accounts.client_id)""",
-                {"did": did, "ak": data.api_key, "id": save_ident, "pw": data.password,
-                 "dm": int(data.demo), "act": active, "aid": account_id, "cid": cid},
+                                 client_id = COALESCE(NULLIF(EXCLUDED.client_id, ''), accounts.client_id)""",
+                {"did": did, "ak": data.api_key, "id": ident, "pw": data.password, "dm": int(data.demo),
+                 "act": active, "aid": account_id, "cid": cid, "mode_switched": int(mode_switched)},
             )
             _slow("upsert", t)
             if cid:
@@ -1103,6 +1110,19 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 })
 
         _clear_mode_session(ident, demo)
+        # Fresh manual start must not inherit a prior stopped/error UI state.
+        await asyncio.to_thread(bot_pool._write_state, bot_key, {
+            "bot": {
+                "state": "CONNECTING",
+                "is_running": True,
+                "running": True,
+                "symbols": list((bot_pool.get_state(bot_key) or {}).get("bot", {}).get("symbols", []) or []),
+                "error": None,
+                "message": "Starting bot...",
+                "user_stopped": False,
+            },
+            "account": {},
+        })
         result = await asyncio.to_thread(
             bot_pool.start,
             identifier=ident,
@@ -1111,6 +1131,17 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             demo=demo,
             skip_validation=True,
         )
+        if not result.get("success"):
+            await asyncio.to_thread(bot_pool._write_state, bot_key, {
+                "bot": {
+                    "state": "IDLE",
+                    "is_running": False,
+                    "running": False,
+                    "error": result.get("error") or "Bot could not start.",
+                    "message": result.get("error") or "Bot could not start.",
+                    "user_stopped": False,
+                },
+            })
         if result["success"]:
             await set_account_active(ident, True)
             if not demo:
@@ -1170,10 +1201,33 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 "action_required": "close_all",
             })
         result = await asyncio.to_thread(bot_pool.stop, bot_key)
-        if result["success"]:
-            await set_account_active(ident, False)
-            bot_pool.add_log(bot_key, "Bot stopped.", "WARNING")
-            _invalidate_poll_cache(did)
+        if not result.get("success"):
+            # Idempotent stop: still mark inactive and clear stale running state.
+            already_stopped = "No bot running" in str(result.get("error") or "")
+            if not already_stopped:
+                return result
+            result = {"success": True, "message": "Bot already stopped"}
+        await set_account_active(ident, False)
+        await db_mod.execute(
+            "UPDATE accounts SET active = 0 WHERE lower(identifier) = :id",
+            {"id": ident.lower()},
+        )
+        if bot_pool:
+            bot_pool.add_log(bot_key, "Bot stopped by user.", "WARNING")
+            await asyncio.to_thread(bot_pool._write_state, bot_key, {
+                "bot": {
+                    "state": "IDLE",
+                    "is_running": False,
+                    "running": False,
+                    "symbols": [],
+                    "error": "Bot stopped by user.",
+                    "message": "Bot stopped by user.",
+                    "user_stopped": True,
+                },
+                "account": {},
+            })
+        _invalidate_device_cache(did)
+        _invalidate_poll_cache(did)
         return result
 
     @app.get("/api/device/bot/state")
