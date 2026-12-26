@@ -1248,9 +1248,17 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         acct = _pick_account(dev)
         bot_key = _acct_key(acct)
         running = await asyncio.to_thread(bot_pool.is_running, bot_key)
-        if not running:
-            return {"connected": False, "connecting": False, "waiting_for_funds": False, "error": None, "broker": "Capital.com"}
         state = await asyncio.to_thread(bot_pool.get_state, bot_key)
+        if not running:
+            err = None
+            if isinstance(state, dict):
+                bot_data = state.get("bot") or {}
+                account = state.get("account") or {}
+                if state.get("error") == "init_failed" or bot_data.get("state") == "STOPPED":
+                    err = account.get("error") or state.get("error") or "Bot could not start. Please try again."
+                    if err == "init_failed":
+                        err = "Bot could not start. Please check your credentials and try again."
+            return {"connected": False, "connecting": False, "waiting_for_funds": False, "error": err, "broker": "Capital.com"}
         if state is None:
             return {"connected": False, "connecting": True, "waiting_for_funds": False, "error": None, "broker": "Capital.com"}
         account = state.get("account") or {}
