@@ -923,7 +923,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         demo = bool(data.demo)
         prev_demo = bool(acct.get("demo", True))
         mode_switched = prev_demo != demo
-        if bot_pool:
+        if mode_switched and bot_pool:
             running = await asyncio.to_thread(bot_pool.list)
             for item in running:
                 if billing_identifier(str(item.get("identifier") or "")) == ident:
@@ -937,19 +937,19 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 "UPDATE accounts SET demo = :dm, active = 0 WHERE device_id = :did AND identifier = :id",
                 {"dm": int(demo), "did": did, "id": ident},
             )
-        bot_key = account_key(ident, demo)
-        if bot_pool:
-            _clear_mode_session(ident, not demo)
-            _clear_mode_session(ident, demo)
-            prev_type = "demo" if not demo else "live"
-            new_type = "demo" if demo else "live"
-            bot_pool.add_log(bot_key, f"Account switched from {prev_type} to {new_type}. Fresh {new_type} session loaded.", "INFO")
-            if not demo:
-                await create_notification(
-                    ident, "live_account_active", "Live account active",
-                    "Your live account is connected. Trial/limits and fee tracking now apply.",
-                    {"mode": "live"},
-                )
+            bot_key = account_key(ident, demo)
+            if bot_pool:
+                _clear_mode_session(ident, not demo)
+                _clear_mode_session(ident, demo)
+                prev_type = "demo" if not demo else "live"
+                new_type = "demo" if demo else "live"
+                bot_pool.add_log(bot_key, f"Account switched from {prev_type} to {new_type}. Fresh {new_type} session loaded.", "INFO")
+                if not demo:
+                    await create_notification(
+                        ident, "live_account_active", "Live account active",
+                        "Your live account is connected. Trial/limits and fee tracking now apply.",
+                        {"mode": "live"},
+                    )
         _invalidate_device_cache(did)
         _invalidate_poll_cache(did)
         return {
