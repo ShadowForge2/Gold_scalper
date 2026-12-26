@@ -710,20 +710,6 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             "auto_started": False,
             "already_running": bool(bot_pool and await asyncio.to_thread(bot_pool.is_running, account_key(ident, bool(acct.get("demo", True))))),
         }
-        error_code = start_state.get("error_code")
-        if error_code in ("invalid_credentials", "auth_dropped"):
-            return JSONResponse(status_code=401, content={
-                **response,
-                "ok": False,
-                "error": RESTORE_INVALID_CREDENTIALS_MESSAGE,
-                "action_required": "check_credentials",
-            })
-        if error_code == "start_failed":
-            return JSONResponse(status_code=503, content={
-                **response,
-                "ok": False,
-                "error": BOT_START_ERROR_MESSAGE,
-            })
         return response
 
     @app.post("/api/device/accounts")
@@ -1325,6 +1311,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return {"connected": False, "connecting": False, "waiting_for_funds": False, "error": account.get("error", "Connection lost"), "broker": "Capital.com"}
         if bot_state in ("STOPPED",):
             return {"connected": False, "connecting": False, "waiting_for_funds": False, "error": "Bot stopped", "broker": "Capital.com"}
+        if bot_state == "CONNECTING":
+            return {"connected": False, "connecting": True, "waiting_for_funds": False, "error": None, "broker": "Capital.com"}
         return {
             "connected": True,
             "connecting": False,
