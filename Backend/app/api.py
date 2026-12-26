@@ -569,7 +569,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             skip_validation=True,
         )
         if result.get("success"):
-            await set_account_active(identifier, True)
+            await set_account_active(identifier, True, demo=bool(acct.get("demo", True)))
 
     @app.post("/api/device/sync/ack")
     async def device_sync_ack(device_id: str = Header(None, alias="X-Device-Id")):
@@ -644,7 +644,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             skip_validation=False,
         )
         if result.get("success"):
-            await set_account_active(ident, True)
+            await set_account_active(ident, True, demo=bool(acct.get("demo", True)))
             clear_auth_failures(ident)
             out["auto_started"] = True
             if not bool(acct.get("demo", True)):
@@ -934,8 +934,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         clear_auth_failures(ident)
         if mode_switched:
             await db_mod.execute(
-                "UPDATE accounts SET demo = :dm, active = 0 WHERE device_id = :did AND identifier = :id",
-                {"dm": int(demo), "did": did, "id": ident},
+                "UPDATE accounts SET demo = :dm, active = 0 WHERE identifier = :id",
+                {"dm": int(demo), "id": ident},
             )
             bot_key = account_key(ident, demo)
             if bot_pool:
@@ -950,7 +950,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                         "Your live account is connected. Trial/limits and fee tracking now apply.",
                         {"mode": "live"},
                     )
-        _invalidate_device_cache(did)
+        _invalidate_device_cache()
         _invalidate_poll_cache(did)
         return {
             "success": True,
@@ -1080,7 +1080,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         bot_key = _acct_key(acct)
 
         if await asyncio.to_thread(bot_pool.is_running, bot_key):
-            await set_account_active(ident, True)
+            await set_account_active(ident, True, demo=demo)
             return {"message": "Bot already running for this account", "already_running": True}
 
         if is_auth_dropped(ident):
@@ -1143,7 +1143,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 },
             })
         if result["success"]:
-            await set_account_active(ident, True)
+            await set_account_active(ident, True, demo=demo)
             if not demo:
                 async def _post_start_live():
                     def _fetch_balance():

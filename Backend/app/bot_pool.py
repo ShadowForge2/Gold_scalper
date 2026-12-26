@@ -46,6 +46,25 @@ class BotPool:
         self._state_cache_ts: Dict[str, float] = {}
         os.makedirs(STATE_DIR, exist_ok=True)
 
+    def _note_mode_stop(self, ident: str, to_demo: bool):
+        self._write_state(ident, {
+            "state": "STOPPED",
+            "bot": {
+                "state": "STOPPED",
+                "is_running": False,
+                "running": False,
+                "error": None,
+                "message": "Bot stopped after account mode change",
+                "user_stopped": False,
+            },
+            "account": {},
+        })
+        self.add_log(
+            ident,
+            f"Bot stopped after switching to {'Demo' if to_demo else 'Live'} account mode.",
+            "INFO",
+        )
+
     def start(self, identifier: str, api_key: str, password: str, demo: bool = True,
               skip_validation: bool = False) -> Dict:
         ident = account_key(identifier, demo)
@@ -56,12 +75,14 @@ class BotPool:
             if other_bot is not None:
                 self.stop(other, close_positions=False)
                 self.clear_session(other)
+                self._note_mode_stop(other, demo)
         with self._lock:
             old = self._bots.get(ident)
             running_demo = bool(getattr(old, "is_demo", demo)) if old else None
         if old is not None and running_demo is not None and running_demo != bool(demo):
             self.stop(ident, close_positions=False)
             self.clear_session(ident)
+            self._note_mode_stop(ident, demo)
 
         with self._lock:
             if ident in self._bots:
@@ -370,8 +391,25 @@ class BotPool:
             demo=creds["demo"],
         )
         if not ok:
-            bot.logger.error("Failed to initialize bot with credentials")
-            self._write_state(ident, {"state": "STOPPED", "error": "init_failed"})
+            try:
+                bot.logger.error(f"Failed to initialize bot: {bot.client.last_error_hint()}")
+            except Exception:
+                bot.logger.error("Failed to initialize bot with credentials")
+            message = "Bot could not connect. Check your credentials and try again."
+            self._write_state(ident, {
+                "state": "STOPPED",
+                "error": "init_failed",
+                "bot": {
+                    "state": "STOPPED",
+                    "is_running": False,
+                    "running": False,
+                    "error": message,
+                    "message": message,
+                    "user_stopped": False,
+                },
+                "account": {},
+            })
+            self.add_log(ident, message, "ERROR")
             self._remove_bot(ident, bot)
             auth_ident = billing_identifier(creds.get("identifier") or ident)
             auth_state = record_auth_failure(auth_ident)

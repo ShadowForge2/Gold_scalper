@@ -302,11 +302,23 @@ async def remove_account(device_id: str, identifier: str) -> bool:
     return await detach_account(device_id, identifier)
 
 
-async def set_account_active(identifier: str, active: bool):
-    await db_mod.execute(
-        "UPDATE accounts SET active = :act WHERE identifier = :id",
-        {"act": int(active), "id": identifier},
-    )
+async def set_account_active(identifier: str, active: bool,
+                             demo: Optional[bool] = None):
+    ident = (identifier or "").strip().lower()
+    if active and demo is not None:
+        await db_mod.execute(
+            "UPDATE accounts SET active = 0 WHERE identifier = :id AND demo != :dm",
+            {"id": ident, "dm": int(bool(demo))},
+        )
+        await db_mod.execute(
+            "UPDATE accounts SET active = :act WHERE identifier = :id AND demo = :dm",
+            {"act": int(active), "id": ident, "dm": int(bool(demo))},
+        )
+    else:
+        await db_mod.execute(
+            "UPDATE accounts SET active = :act WHERE identifier = :id",
+            {"act": int(active), "id": ident},
+        )
     _invalidate_device_cache()
 
 
