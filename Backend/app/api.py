@@ -910,19 +910,20 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not _db_ok():
             return _no_db()
         did = device_id or "unknown"
-        rows = await db_mod.fetch_all(
-            """SELECT device_id, identifier, api_key, password, demo, active, client_id
-             FROM accounts
-             WHERE device_id = :did AND (:id IS NULL OR identifier = :id)
-             ORDER BY active DESC, identifier ASC""",
-            {"did": did, "id": (data.identifier or "").strip().lower() or None},
-        )
-        acct = dict(rows[0]) if rows else None
+        dev = await get_device(did)
+        accounts = (dev or {}).get("accounts") or []
+        ident = (data.identifier or "").strip().lower()
+        acct = None
+        if ident:
+            for a in accounts:
+                if str(a.get("identifier") or "").strip().lower() == ident:
+                    acct = a
+                    break
+        if acct is None and accounts:
+            acct = _pick_account(dev)
         if acct is None:
             return JSONResponse(status_code=404, content={"error": "No saved account on this device."})
         ident = str(acct.get("identifier") or "").strip().lower()
-        api_key = str(acct.get("api_key") or "").strip()
-        password = str(acct.get("password") or "").strip()
         demo = bool(data.demo)
         prev_demo = bool(acct.get("demo", True))
         mode_switched = prev_demo != demo
@@ -934,18 +935,6 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                         "error": "Stop the bot and close all positions before switching account mode.",
                         "action_required": "stop_bot",
                     })
-        try:
-            ok, err_msg, _ = await asyncio.wait_for(
-                asyncio.to_thread(_validate_capital_credentials, api_key, ident, password, demo),
-                timeout=18,
-            )
-        except asyncio.TimeoutError:
-            return JSONResponse(status_code=400, content={"error": "Capital.com did not respond in time. Please try again."})
-        except Exception:
-            return JSONResponse(status_code=400, content={"error": "Could not verify Capital.com credentials. Please try again."})
-        if not ok:
-            status = 401 if err_msg == INVALID_CREDENTIALS_MESSAGE or "Invalid credentials" in err_msg or "API key is disabled" in err_msg else 400
-            return JSONResponse(status_code=status, content={"error": err_msg or INVALID_CREDENTIALS_MESSAGE})
         clear_auth_failures(ident)
         if mode_switched:
             await db_mod.execute(
@@ -954,7 +943,6 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             )
         bot_key = account_key(ident, demo)
         if bot_pool:
-            old_key = account_key(ident, not demo)
             _clear_mode_session(ident, not demo)
             _clear_mode_session(ident, demo)
             prev_type = "demo" if not demo else "live"
