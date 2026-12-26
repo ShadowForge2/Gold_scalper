@@ -1105,7 +1105,12 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             bal = 0.0
             if state_data and state_data.get("account") and not state_data["account"].get("error"):
                 bal = state_data["account"].get("balance", 0)
-            if not await can_start_live(ident, bal, demo=demo):
+            try:
+                allowed = await can_start_live(ident, bal, demo=demo)
+            except Exception:
+                logger.exception("Subscription check failed for %s", ident)
+                allowed = True
+            if not allowed:
                 sub = await get_subscription(ident, bal, demo=demo)
                 return JSONResponse(status_code=402, content={
                     "error": "Trial expired. Unpaid fees must be settled.",
@@ -1114,18 +1119,21 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
 
         _clear_mode_session(ident, demo)
         # Fresh manual start must not inherit a prior stopped/error UI state.
-        await asyncio.to_thread(bot_pool._write_state, bot_key, {
-            "bot": {
-                "state": "CONNECTING",
-                "is_running": True,
-                "running": True,
-                "symbols": list((bot_pool.get_state(bot_key) or {}).get("bot", {}).get("symbols", []) or []),
-                "error": None,
-                "message": "Starting bot...",
-                "user_stopped": False,
-            },
-            "account": {},
-        })
+        try:
+            await asyncio.to_thread(bot_pool._write_state, bot_key, {
+                "bot": {
+                    "state": "CONNECTING",
+                    "is_running": True,
+                    "running": True,
+                    "symbols": [],
+                    "error": None,
+                    "message": "Starting bot...",
+                    "user_stopped": False,
+                },
+                "account": {},
+            })
+        except Exception:
+            pass
         result = await asyncio.to_thread(
             bot_pool.start,
             identifier=ident,
