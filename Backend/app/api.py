@@ -560,13 +560,16 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         bot_key = _acct_key(acct)
         if bot_pool.is_running(bot_key):
             return
-        await bot_pool.start(
+        result = await asyncio.to_thread(
+            bot_pool.start,
             identifier=acct["identifier"],
             api_key=acct["api_key"],
             password=acct["password"],
             demo=bool(acct.get("demo", True)),
+            skip_validation=True,
         )
-        await set_account_active(identifier, True)
+        if result.get("success"):
+            await set_account_active(identifier, True)
 
     @app.post("/api/device/sync/ack")
     async def device_sync_ack(device_id: str = Header(None, alias="X-Device-Id")):
@@ -1995,7 +1998,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         amount = result.get("amount", 0)
         if bot_pool and ident:
             acct = await get_account_by_identifier(ident)
-            bot_pool.add_log(_acct_key(acct), f"Payment of ₦{amount:.2f} verified. Subscription active for 30 more days.", "INFO")
+            bot_pool.add_log(_acct_key(acct), f"Payment verified (${float(result.get('amount_usd', 0) or 0):.2f}). Subscription active for 30 more days.", "INFO")
         await _restore_bot_after_payment(ident)
         return {"message": "Payment verified", "data": result}
 

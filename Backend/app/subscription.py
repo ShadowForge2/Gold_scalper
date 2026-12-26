@@ -16,6 +16,7 @@ from app import database as db_mod
 from app import email_service
 from app import funding
 from app import identity
+import config as cfg
 
 logger = logging.getLogger("GoldScalper")
 
@@ -877,6 +878,35 @@ def verify_paystack_webhook(body: bytes, signature: str) -> bool:
     return hmac.compare_digest(expected, signature)
 
 
+async def _is_payment_processed(reference: str) -> bool:
+    ref = (reference or "").strip()
+    if not ref:
+        return False
+    row = await db_mod.fetch_one(
+        "SELECT ref_key FROM processed_payments WHERE ref_key = :ref LIMIT 1",
+        {"ref": ref},
+    )
+    return row is not None
+
+
+async def _mark_payment_processed(reference: str, identifier: str, gateway: str, amount: float):
+    ref = (reference or "").strip()
+    if not ref:
+        return
+    await db_mod.execute(
+        """INSERT INTO processed_payments (ref_key, identifier, gateway, amount, processed_at)
+           VALUES (:ref, :id, :gw, :amt, :ts)
+           ON CONFLICT (ref_key) DO NOTHING""",
+        {
+            "ref": ref,
+            "id": (identifier or "").strip().lower(),
+            "gw": gateway,
+            "amt": float(amount or 0),
+            "ts": datetime.utcnow().isoformat(),
+        },
+    )
+
+
 async def initialize_payment(email: str, amount_kobo: int, metadata: Dict = None, channels: List[str] = None, currency: str = "NGN") -> Optional[Dict]:
     if not PAYSTACK_SECRET:
         return None
@@ -909,38 +939,47 @@ async def verify_payment(reference: str) -> Optional[Dict]:
         if data.get("status") != "success":
             return None
         meta = data.get("metadata", {}) or {}
-        identifier = meta.get("identifier", "")
-        amount_paid = float(data.get("amount", 0)) / 100
+        identifier = (meta.get("identifier", "") or "").strip().lower()
+        amount_raw = float(data.get("amount", 0)) / 100
+        currency = str(data.get("currency") or "NGN").upper()
+        if currency == "NGN":
+            rate = float(getattr(cfg, "USD_TO_NGN_RATE", 1500.0) or 1500.0)
+            amount_paid_usd = round(amount_raw / rate, 2) if rate > 0 else round(amount_raw, 2)
+        else:
+            amount_paid_usd = round(amount_raw, 2)
+        amount_paid_ngn = round(amount_raw, 2) if currency == "NGN" else round(amount_paid_usd * float(getattr(cfg, "USD_TO_NGN_RATE", 1500.0) or 1500.0), 2)
 
-        record = await _get_sub_record(identifier)
+        record = await _get_sub_record(identifier) if identifier else None
         if record:
-            record["paid_amount"] = record.get("paid_amount", 0) + amount_paid
+            record["paid_amount"] = round(float(record.get("paid_amount", 0) or 0) + amount_paid_usd, 2)
             record["subscribed"] = True
             existing_end = record.get("subscription_end")
             if existing_end and datetime.fromisoformat(existing_end) > datetime.utcnow():
                 record["subscription_end"] = (datetime.fromisoformat(existing_end) + timedelta(days=30)).isoformat()
             else:
                 record["subscription_end"] = (datetime.utcnow() + timedelta(days=30)).isoformat()
-            remaining = amount_paid
+            remaining = amount_paid_usd
             for p in record.get("monthly_periods", []):
                 if not p.get("fee_paid") and p.get("fee_15pct", 0) > 0:
-                    if remaining >= p["fee_15pct"]:
+                    if remaining >= float(p["fee_15pct"] or 0):
                         p["fee_paid"] = True
                         p["paid_at"] = datetime.utcnow().isoformat()
-                        remaining -= p["fee_15pct"]
+                        remaining = round(remaining - float(p["fee_15pct"] or 0), 2)
                     else:
                         break
             await _save_sub_record(record)
-            await _mark_payment_processed(reference, identifier, "paystack", amount_paid)
+            await _mark_payment_processed(reference, identifier, "paystack", amount_paid_usd)
             try:
                 await email_service.email_billing_payment_received(
-                    identifier, amount_paid, record.get("subscription_end") or "")
+                    identifier, amount_paid_usd, record.get("subscription_end") or "")
             except Exception as e:
                 logger.debug("Payment email (paystack) failed: %s", e)
 
         return {
             "identifier": identifier,
-            "amount": amount_paid,
+            "amount": amount_paid_ngn,
+            "amount_usd": amount_paid_usd,
+            "currency": currency,
             "subscription_end": record["subscription_end"] if record else None,
         }
     except Exception:
