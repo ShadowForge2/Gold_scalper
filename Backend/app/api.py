@@ -1117,7 +1117,10 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     "subscription": sub,
                 })
 
-        _clear_mode_session(ident, demo)
+        try:
+            _clear_mode_session(ident, demo)
+        except Exception:
+            logger.exception("Failed to clear mode session before start for %s", bot_key)
         # Fresh manual start must not inherit a prior stopped/error UI state.
         try:
             await asyncio.to_thread(bot_pool._write_state, bot_key, {
@@ -1133,7 +1136,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 "account": {},
             })
         except Exception:
-            pass
+            logger.exception("Failed to write pre-start state for %s", bot_key)
         result = await asyncio.to_thread(
             bot_pool.start,
             identifier=ident,
