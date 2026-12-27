@@ -298,6 +298,26 @@ CLID_OVERSEER_EARLY_ENTRY_CONV_MIN = _env_float("CLID_OVERSEER_EARLY_ENTRY_CONV_
 CLID_OVERSEER_EARLY_ENTRY_DISP_MIN = _env_float("CLID_OVERSEER_EARLY_ENTRY_DISP_MIN", 0.45)
 CLID_OVERSEER_EARLY_ENTRY_REJ_MAX = _env_float("CLID_OVERSEER_EARLY_ENTRY_REJ_MAX", -0.20)
 CLID_OVERSEER_EARLY_ENTRY_COOLDOWN_BARS = _env_int("CLID_OVERSEER_EARLY_ENTRY_COOLDOWN_BARS", 6)
+# Per-symbol overseer profile. CLID reads every pair the same way, but the veto
+# characteristics that actually improve WR/PF differ by pair and must be validated
+# before being trusted. "v5" = the 5-check OR veto (XAUUSD-validated). Factor
+# vetoes use aligned factor < threshold. Unlisted symbols fall back to
+# CLID_OVERSEER_DEFAULT_PROFILE (empty = observe-only / no entry veto).
+CLID_OVERSEER_DEFAULT_PROFILE = _env_str("CLID_OVERSEER_DEFAULT_PROFILE", "")
+CLID_OVERSEER_SYMBOL_RULES = {
+    # XAUUSD: validated robust bundle across May+Jun 2026.
+    "XAUUSD": {"veto": ["v5"], "hold": True},
+    # US100: dynamic whole-reading overseer (case-by-case intelligence using
+    # hypothesis/confidence/revision/factors/context, not one fixed rule).
+    # Passed Mar 2-10 (+2.99R), Apr 1-10 (+2.70R), May (+0.57R) OOS.
+    "US100": {"veto": ["dynamic"], "hold": False},
+    # US500: dynamic whole-reading veto FAILED OOS (May -3.89R, Apr -1.27R,
+    # caught 0/5 losers, vetoed 40 winners) -> observe-only.
+    "US500": {"veto": [], "hold": False},
+    # US30: dynamic veto mixed on small OOS samples (May +1.86R catching -3.04
+    # loser, Apr -0.76R catching 0/1) -> not robust, observe-only.
+    "US30": {"veto": [], "hold": False},
+}
 # Continuation re-entry ("buy more"): after a PROFITABLE pull trade closes, if
 # the H1 signal is STILL active in that direction and price has RETRACED BACK to
 # (or beyond) the closed trade's entry (e.g. long closed after 100 -> 110, price

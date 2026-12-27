@@ -1118,6 +1118,17 @@ class Bot:
             return 0.0
         return float(rd.get("factors", {}).get(name, {}).get("value", 0.0)) * d
 
+    def _clid_symbol_rules(self, sym: str) -> Dict:
+        rules = getattr(cfg, "CLID_OVERSEER_SYMBOL_RULES", {})
+        out = rules.get(str(sym).upper())
+        if out is None:
+            profile = str(getattr(cfg, "CLID_OVERSEER_DEFAULT_PROFILE", "") or "").strip().lower()
+            if profile == "v5":
+                return {"veto": ["v5"], "hold": True}
+            return {"veto": [], "hold": False}
+        return {"veto": list(out.get("veto", [])), "hold": bool(out.get("hold", False))}
+
+
     def _clid_overseer(self, sym: str, direction, mode: str = "entry") -> Dict:
         enabled = (
             getattr(cfg, "CLID_OVERSEER_ENABLED", False)
@@ -1188,24 +1199,86 @@ class Bot:
             "decision": rd.get("decision_implication", {}).get("state"),
             "bar": rd.get("last_bar"),
         }
+        rules = self._clid_symbol_rules(sym)
+        vetoes = set(rules.get("veto", []))
         if mode == "entry":
             checks = []
-            if (
+            v5_impulse = (
                 disp > getattr(cfg, "CLID_OVERSEER_DISP_MIN", 0.40)
                 and getattr(cfg, "CLID_OVERSEER_CONV_NEG_MAX", -0.25) < conv < 0
                 and rej > getattr(cfg, "CLID_OVERSEER_REJ_ABSORB_MIN", -0.30)
-            ):
-                checks.append("impulse_trap")
-            if struct < getattr(cfg, "CLID_OVERSEER_STRUCT_MIN", -0.45) and conv < 0:
-                checks.append("structural_opposition")
-            if ctx < getattr(cfg, "CLID_OVERSEER_CTX_MIN", -0.50) and conv < -0.05:
-                checks.append("context_conflict")
-            if rd.get("confidence") == "high" and hyp in opposed:
-                checks.append("high_conf_opposition")
-            if rd.get("revision") == "REVERSED" and hyp in opposed:
-                checks.append("reversal_warning")
+            )
+            v5_struct = struct < getattr(cfg, "CLID_OVERSEER_STRUCT_MIN", -0.45) and conv < 0
+            v5_ctx = ctx < getattr(cfg, "CLID_OVERSEER_CTX_MIN", -0.50) and conv < -0.05
+            v5_conf = rd.get("confidence") == "high" and hyp in opposed
+            v5_rev = rd.get("revision") == "REVERSED" and hyp in opposed
+            if "v5" in vetoes:
+                if v5_impulse:
+                    checks.append("impulse_trap")
+                if v5_struct:
+                    checks.append("structural_opposition")
+                if v5_ctx:
+                    checks.append("context_conflict")
+                if v5_conf:
+                    checks.append("high_conf_opposition")
+                if v5_rev:
+                    checks.append("reversal_warning")
+            else:
+                if "impulse_trap" in vetoes and v5_impulse:
+                    checks.append("impulse_trap")
+                if "structural_opposition" in vetoes and v5_struct:
+                    checks.append("structural_opposition")
+                if "context_conflict" in vetoes and v5_ctx:
+                    checks.append("context_conflict")
+                if "high_conf_opposition" in vetoes and v5_conf:
+                    checks.append("high_conf_opposition")
+                if "reversal_warning" in vetoes and v5_rev:
+                    checks.append("reversal_warning")
+            # Dynamic whole-reading intelligence: evaluates the full CLID reading
+            # case-by-case (no single fixed characteristic). It vetoes only when
+            # multiple independent parts of the reading agree there is danger.
+            if "dynamic" in vetoes:
+                foll = self._clid_factor(rd, "FOLLOW_THROUGH", d)
+                seq = self._clid_factor(rd, "SEQUENCE_PHASE", d)
+                vol = self._clid_factor(rd, "VOLATILITY_AMPLIFIER", d)
+                signed = [disp, conv, rej, foll, struct, ctx, seq, vol]
+                net = sum(signed) / len(signed)
+                oppose_n = sum(1 for v in signed if v < -0.05)
+                align_n = sum(1 for v in signed if v > 0.05)
+                conf = rd.get("confidence")
+                rev = rd.get("revision")
+                dec = rd.get("decision_implication", {}).get("state")
+                # Clear danger: CLID is explicitly opposed with strong conviction.
+                if hyp in opposed and conf == "high":
+                    checks.append("dynamic_opposed_high_conf")
+                if hyp in opposed and rev == "REVERSED":
+                    checks.append("dynamic_opposed_reversed")
+                # Confirmed danger: opposed hypothesis + moderate+ confidence and
+                # structure/conviction or broad factor agreement against trade.
+                if hyp in opposed and conf == "moderate" and conv < -0.05 and struct < -0.25:
+                    checks.append("dynamic_opposed_struct_conv")
+                if hyp in opposed and conf == "moderate" and oppose_n >= 4 and net < -0.10:
+                    checks.append("dynamic_opposed_net")
+                # Context danger: not aligned, most factors against, conviction weak.
+                if (hyp not in aligned) and net < -0.20 and oppose_n >= 5 and conv < -0.05:
+                    checks.append("dynamic_context_against")
+                # Decision-layer danger.
+                if dec == "AVOID" and (oppose_n >= 3 or hyp in opposed):
+                    checks.append("dynamic_avoid")
+                factors.update({"foll": round(foll, 3), "seq": round(seq, 3), "vol": round(vol, 3), "net": round(net, 3), "opp_n": oppose_n, "ali_n": align_n})
+            factor_map = {
+                "follow_through_lt_-0.25": ("FOLLOW_THROUGH", -0.25, "follow_through_weak"),
+                "follow_through_lt_-0.15": ("FOLLOW_THROUGH", -0.15, "follow_through_weak"),
+                "volatility_lt_-0.05": ("VOLATILITY_AMPLIFIER", -0.05, "volatility_weak"),
+                "conviction_lt_-0.05": ("CONVICTION", -0.05, "conviction_weak"),
+            }
+            for key, (fname, th, label) in factor_map.items():
+                if key in vetoes and self._clid_factor(rd, fname, d) < th:
+                    checks.append(label)
+            if "monitor_decision" in vetoes and rd.get("decision_implication", {}).get("state") == "MONITOR":
+                checks.append("monitor_decision")
             out = (
-                {**base, "approved": False, "verdict": "VETO", "reason": ",".join(checks)}
+                {**base, "approved": False, "verdict": "VETO", "reason": ",".join(sorted(set(checks)))}
                 if checks
                 else {**base, "approved": True, "verdict": "APPROVE", "reason": "aligned_or_neutral"}
             )
@@ -1218,8 +1291,10 @@ class Bot:
             else:
                 out = {**base, "approved": False, "verdict": "HOLD", "reason": "no_control_loss"}
         else:
+            hold_ok = bool(self._clid_symbol_rules(sym).get("hold", False))
             if (
-                conv > getattr(cfg, "CLID_OVERSEER_HOLD_CONV_MIN", 0.05)
+                hold_ok
+                and conv > getattr(cfg, "CLID_OVERSEER_HOLD_CONV_MIN", 0.05)
                 and rej < getattr(cfg, "CLID_OVERSEER_HOLD_REJ_MAX", 0.0)
                 and disp > getattr(cfg, "CLID_OVERSEER_HOLD_DISP_MIN", 0.40)
                 and hyp in aligned
