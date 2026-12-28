@@ -1468,6 +1468,13 @@ class Bot:
         """Fetch fresh M1 bars for the pull engine (long history on a refresh
         timer, short tail every tick). Returns the recent frame or None."""
         now = time.time()
+        settle = float(getattr(cfg, "SHARED_BAR_SETTLE_SEC", 10.0))
+        now_dt = datetime.utcnow()
+        bar_end = now_dt.replace(
+            minute=(now_dt.minute // 5) * 5, second=0, microsecond=0
+        )
+        if settle > 0 and now_dt < bar_end + timedelta(seconds=settle):
+            return None
         refresh = getattr(cfg, "PULL_REFRESH_SEC", 15)
         # Force refresh near H1 boundary (last 2 min before the hour) so the
         # engine doesn't trade on stale h1dir/ATR when the candle can flip.
@@ -1476,7 +1483,6 @@ class Bot:
         force = near_h1 and (now - self._symbol_pull_cache_ts.get(sym, 0.0)) >= 5
         try:
             if force or (now - self._symbol_pull_cache_ts.get(sym, 0.0)) >= refresh:
-                from datetime import timedelta
                 hist = int(getattr(cfg, "PULL_M1_HISTORY_BARS", 8000))
                 window_min = hist + 600
                 to_dt = datetime.utcnow()
@@ -1491,6 +1497,14 @@ class Bot:
         try:
             recent = self.client.get_rates(sym, 1, 30)
             if recent is not None and len(recent) > 0:
+                if settle > 0:
+                    max_t = pd.to_datetime(recent["time"]).max()
+                    if (
+                        pd.isna(max_t)
+                        or max_t < bar_end - timedelta(minutes=1)
+                        or max_t > bar_end
+                    ):
+                        return None
                 self._clid_observe(sym, recent)
                 return recent
         except Exception as e:

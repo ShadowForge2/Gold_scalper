@@ -259,6 +259,7 @@ PULL_ENGINE_ENABLED = {
 }
 PULL_M1_HISTORY_BARS = _env_int("PULL_M1_HISTORY_BARS", 8000)
 PULL_REFRESH_SEC = _env_int("PULL_REFRESH_SEC", 15)
+SHARED_BAR_SETTLE_SEC = _env_float("SHARED_BAR_SETTLE_SEC", 10.0)
 PULL_MIN_H1_BARS = _env_int("PULL_MIN_H1_BARS", 30)  # completed H1 candles before trading
 # PUMP_ATR — a single M5 candle whose favourable body exceeds this many H1-ATR
 # is treated as a sudden pump; the trade exits at that candle's close to capture
