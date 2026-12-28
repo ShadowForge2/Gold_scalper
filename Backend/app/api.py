@@ -203,6 +203,17 @@ def _validate_capital_credentials(api_key: str, ident: str, password: str, demo:
             if rs.ok:
                 sd = rs.json() or {}
                 cid = str(sd.get("clientId") or "").strip() or None
+            if not cid:
+                ra = requests.get(
+                    f"{base}/api/v1/accounts",
+                    headers={"CST": cst, "X-SECURITY-TOKEN": token},
+                    timeout=8,
+                )
+                if ra.ok:
+                    ad = ra.json() or {}
+                    if isinstance(ad, list):
+                        ad = ad[0] if ad else {}
+                    cid = str(ad.get("clientId") or "").strip() or None
         except Exception:
             pass
     return True, "", cid
@@ -710,23 +721,27 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not existing:
             return {"ok": True, "restored": False, "account": None, "auto_started": False, "already_running": False}
 
-        restored = await restore_device_by_capital_id(ident, did, client_id=existing.get("client_id"))
+        canonical_ident = str(existing.get("identifier") or ident).strip().lower()
+        cid = str(existing.get("client_id") or "").strip() or None
+        restored = await restore_device_by_capital_id(canonical_ident, did, client_id=cid)
         acct = None
         if restored:
-            acct = next((a for a in restored.get("accounts", []) if str(a.get("identifier", "")).strip().lower() == ident), None)
+            acct = next((a for a in restored.get("accounts", []) if str(a.get("identifier", "")).strip().lower() == canonical_ident), None)
         if acct is None:
-            acct = await get_account_by_identifier(ident)
+            acct = await get_account_by_identifier(canonical_ident)
         if acct is None:
             return {"ok": True, "restored": False, "account": None, "auto_started": False, "already_running": False}
 
+        final_ident = str(acct.get("identifier") or canonical_ident).strip().lower()
         _invalidate_device_cache(did)
         _invalidate_poll_cache(did)
         response = {
             "ok": True,
             "restored": True,
             "account": sanitize_account(acct),
+            "canonical_identifier": final_ident if final_ident != ident else None,
             "auto_started": False,
-            "already_running": bool(bot_pool and await asyncio.to_thread(bot_pool.is_running, account_key(ident, bool(acct.get("demo", True))))),
+            "already_running": bool(bot_pool and await asyncio.to_thread(bot_pool.is_running, account_key(final_ident, bool(acct.get("demo", True))))),
         }
         return response
 
@@ -736,14 +751,6 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return _no_db()
         did = device_id or "unknown"
         ident = data.identifier
-        if bot_pool:
-            running = await asyncio.to_thread(bot_pool.list)
-            for item in running:
-                if billing_identifier(str(item.get("identifier") or "")) == ident.lower():
-                    return JSONResponse(status_code=409, content={
-                        "error": "Stop the bot and close all positions before editing account credentials.",
-                        "action_required": "stop_bot",
-                    })
 
         def _validate_creds():
             return _validate_capital_credentials(data.api_key, ident, data.password, bool(data.demo))
@@ -767,6 +774,40 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 "error": err_msg or INVALID_CREDENTIALS_MESSAGE,
                 "action_required": "check_credentials",
             })
+
+        if bot_pool:
+            running = await asyncio.to_thread(bot_pool.list)
+            same_running = [
+                item for item in running
+                if billing_identifier(str(item.get("identifier") or "")) == ident.lower()
+            ]
+            if same_running:
+                stored = await get_account_by_identifier(ident)
+                same_creds = bool(
+                    stored
+                    and str(stored.get("api_key") or "") == data.api_key
+                    and str(stored.get("password") or "") == data.password
+                    and bool(stored.get("demo", True)) == bool(data.demo)
+                )
+                if same_creds:
+                    return JSONResponse(status_code=409, content={
+                        "error": "Stop the bot and close all positions before editing account credentials.",
+                        "action_required": "stop_bot",
+                    })
+                target_key = account_key(ident, bool(data.demo))
+                to_stop = [
+                    item for item in same_running
+                    if str(item.get("identifier") or "") == target_key
+                ] or same_running
+                for item in to_stop:
+                    old_key = str(item.get("identifier") or "")
+                    try:
+                        await asyncio.to_thread(bot_pool.stop, old_key, False)
+                    except Exception as e:
+                        logger.warning("Stop before credential swap failed for %s: %s", old_key, e)
+                    _clear_mode_session(ident, True)
+                    _clear_mode_session(ident, False)
+                _invalidate_poll_cache(did)
 
         async def _save_account():
             t0 = time.monotonic()
@@ -826,6 +867,8 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             active = int((current or canonical or {}).get("active", 0) or 0)
             if mode_switched:
                 active = 0
+            else:
+                active = 1
             t = time.monotonic()
             await db_mod.execute(
                 """INSERT INTO accounts (device_id, api_key, identifier, password, demo,
@@ -848,9 +891,10 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     """UPDATE accounts SET api_key = :ak, password = :pw, demo = :dm,
                               client_id = :cid,
                               account_id = COALESCE(account_id, :aid)
-                       WHERE client_id = :cid OR identifier = :id""",
+                       WHERE client_id = :cid OR identifier = :id OR identifier = :save_ident""",
                     {"ak": data.api_key, "pw": data.password, "dm": int(data.demo),
-                     "cid": cid, "aid": account_id, "id": save_ident},
+                     "cid": cid, "aid": account_id, "id": ident,
+                     "save_ident": save_ident},
                 )
                 _slow("client_update", t)
             if merged and norm_ident != save_ident:
@@ -866,11 +910,14 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             _invalidate_poll_cache(did)
             clear_auth_failures(save_ident)
             clear_auth_failures(norm_ident)
+            if cid:
+                clear_auth_failures(cid)
             try:
                 await identity.migrate_key(norm_ident, cid or None)
             except Exception:
                 pass
             identity.invalidate(norm_ident)
+            identity.invalidate(save_ident)
             if cid:
                 identity.invalidate(cid)
             if merged:
@@ -908,10 +955,19 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
 
         if mode_switched and bot_pool and bool(existing and existing.get("active")):
             await set_account_active(ident, False)
+        else:
+            await set_account_active(ident, True, demo=bool(data.demo))
+        auto_started = False
+        already_running = bool(bot_pool and await asyncio.to_thread(bot_pool.is_running, bot_key))
+        if not mode_switched and not already_running:
+            saved_acct = await get_account_by_identifier(ident)
+            started = await _auto_start_saved_account(saved_acct)
+            auto_started = bool(started.get("auto_started"))
+            already_running = bool(started.get("already_running"))
         return {
             "success": True,
-            "auto_started": False,
-            "already_running": bool(bot_pool and bot_pool.is_running(bot_key)),
+            "auto_started": auto_started,
+            "already_running": already_running,
             "merged": merged,
             "canonical_identifier": ident if merged else None,
             "notice": notice,

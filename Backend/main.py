@@ -7,7 +7,7 @@ from app.bot import Bot
 from app.bot_pool import BotPool, account_key
 from app import database as db_mod
 from app.database import init_db
-from app.auth_failures import is_auth_dropped, record_auth_failure
+from app.auth_failures import clear_auth_failures, is_auth_dropped, record_auth_failure
 from app.subscription import (
     get_active_accounts,
     can_start_live,
@@ -72,6 +72,7 @@ async def _try_start_user_bot(ident: str, api_key: str, password: str, demo: boo
             skip_validation=True,
         )
         if result["success"]:
+            clear_auth_failures(ident)
             bot.logger.info(f"Restored user bot: {ident}")
             return
         err = str(result.get("error", "unknown"))
@@ -180,11 +181,16 @@ async def _restore_user_bots():
         seen = set()
         for acct in accounts:
             ident = str(acct.get("identifier") or "").strip().lower()
+            cid = str(acct.get("client_id") or "").strip()
+            customer = cid or ident
             key = account_key(ident, bool(acct.get("demo", True)))
-            if not ident or key in seen:
+            if not ident or customer in seen or key in seen:
                 continue
+            seen.add(customer)
             seen.add(key)
             if bot_pool.is_running(key):
+                continue
+            if is_auth_dropped(ident) or (cid and is_auth_dropped(cid)):
                 continue
             _fire_task(
                 _try_start_user_bot(

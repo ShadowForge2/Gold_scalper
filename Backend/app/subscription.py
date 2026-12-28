@@ -323,9 +323,17 @@ async def set_account_active(identifier: str, active: bool,
 
 
 async def get_account_by_identifier(identifier: str) -> Optional[Dict]:
+    ident = (identifier or "").strip().lower()
     row = await db_mod.fetch_one(
-        "SELECT api_key, identifier, password, demo, active, account_id, client_id FROM accounts WHERE identifier = :id LIMIT 1",
-        {"id": (identifier or "").strip().lower()},
+        """SELECT api_key, identifier, password, demo, active, account_id, client_id, device_id
+           FROM accounts
+           WHERE identifier = :id OR client_id = :id
+           ORDER BY CASE WHEN identifier = :id THEN 0 ELSE 1 END,
+                    CASE WHEN device_id LIKE 'detached:%' THEN 1 ELSE 0 END,
+                    active DESC,
+                    (client_id IS NOT NULL AND client_id <> '') DESC
+           LIMIT 1""",
+        {"id": ident},
     )
     return dict(row) if row else None
 
@@ -374,8 +382,11 @@ async def delete_device_account(device_id: str, identifier: str) -> None:
 
 async def get_active_accounts() -> List[Dict]:
     rows = await db_mod.fetch_all(
-        """SELECT DISTINCT identifier, api_key, password, demo, account_id
-           FROM accounts WHERE active = 1"""
+        """SELECT DISTINCT identifier, api_key, password, demo, account_id, client_id, device_id
+           FROM accounts WHERE active = 1
+           ORDER BY CASE WHEN device_id LIKE 'detached:%' THEN 1 ELSE 0 END,
+                    CASE WHEN client_id IS NULL OR client_id = '' THEN 1 ELSE 0 END,
+                    identifier DESC"""
     )
     return [dict(r) for r in rows]
 
