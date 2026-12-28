@@ -1124,9 +1124,13 @@ class Bot:
         if out is None:
             profile = str(getattr(cfg, "CLID_OVERSEER_DEFAULT_PROFILE", "") or "").strip().lower()
             if profile == "v5":
-                return {"veto": ["v5"], "hold": True}
-            return {"veto": [], "hold": False}
-        return {"veto": list(out.get("veto", [])), "hold": bool(out.get("hold", False))}
+                return {"veto": ["v5"], "hold": True, "strong_agree": False}
+            return {"veto": [], "hold": False, "strong_agree": False}
+        return {
+            "veto": list(out.get("veto", [])),
+            "hold": bool(out.get("hold", False)),
+            "strong_agree": bool(out.get("strong_agree", False)),
+        }
 
 
     def _clid_overseer(self, sym: str, direction, mode: str = "entry") -> Dict:
@@ -1201,8 +1205,30 @@ class Bot:
         }
         rules = self._clid_symbol_rules(sym)
         vetoes = set(rules.get("veto", []))
+        strong_agree_on = (
+            bool(getattr(cfg, "CLID_OVERSEER_STRONG_AGREE_ENABLED", False))
+            and bool(rules.get("strong_agree", False))
+        )
         if mode == "entry":
             checks = []
+            foll = self._clid_factor(rd, "FOLLOW_THROUGH", d)
+            seq = self._clid_factor(rd, "SEQUENCE_PHASE", d)
+            vol = self._clid_factor(rd, "VOLATILITY_AMPLIFIER", d)
+            signed_all = [disp, conv, rej, foll, struct, ctx, seq, vol]
+            net = sum(signed_all) / len(signed_all)
+            oppose_n = sum(1 for v in signed_all if v < -0.05)
+            align_n = sum(1 for v in signed_all if v > 0.05)
+            factors.update({
+                "foll": round(foll, 3), "seq": round(seq, 3), "vol": round(vol, 3),
+                "net": round(net, 3), "opp_n": oppose_n, "ali_n": align_n,
+            })
+            if strong_agree_on:
+                if hyp not in aligned:
+                    checks.append("strong_agree_hyp_not_aligned")
+                if net <= 0:
+                    checks.append("strong_agree_net_not_positive")
+                if conv <= 0:
+                    checks.append("strong_agree_conv_not_positive")
             v5_impulse = (
                 disp > getattr(cfg, "CLID_OVERSEER_DISP_MIN", 0.40)
                 and getattr(cfg, "CLID_OVERSEER_CONV_NEG_MAX", -0.25) < conv < 0
@@ -1238,13 +1264,6 @@ class Bot:
             # case-by-case (no single fixed characteristic). It vetoes only when
             # multiple independent parts of the reading agree there is danger.
             if "dynamic" in vetoes:
-                foll = self._clid_factor(rd, "FOLLOW_THROUGH", d)
-                seq = self._clid_factor(rd, "SEQUENCE_PHASE", d)
-                vol = self._clid_factor(rd, "VOLATILITY_AMPLIFIER", d)
-                signed = [disp, conv, rej, foll, struct, ctx, seq, vol]
-                net = sum(signed) / len(signed)
-                oppose_n = sum(1 for v in signed if v < -0.05)
-                align_n = sum(1 for v in signed if v > 0.05)
                 conf = rd.get("confidence")
                 rev = rd.get("revision")
                 dec = rd.get("decision_implication", {}).get("state")
@@ -1265,7 +1284,6 @@ class Bot:
                 # Decision-layer danger.
                 if dec == "AVOID" and (oppose_n >= 3 or hyp in opposed):
                     checks.append("dynamic_avoid")
-                factors.update({"foll": round(foll, 3), "seq": round(seq, 3), "vol": round(vol, 3), "net": round(net, 3), "opp_n": oppose_n, "ali_n": align_n})
             factor_map = {
                 "follow_through_lt_-0.25": ("FOLLOW_THROUGH", -0.25, "follow_through_weak"),
                 "follow_through_lt_-0.15": ("FOLLOW_THROUGH", -0.15, "follow_through_weak"),
@@ -1280,7 +1298,7 @@ class Bot:
             out = (
                 {**base, "approved": False, "verdict": "VETO", "reason": ",".join(sorted(set(checks)))}
                 if checks
-                else {**base, "approved": True, "verdict": "APPROVE", "reason": "aligned_or_neutral"}
+                else {**base, "approved": True, "verdict": "APPROVE", "reason": "strong_agree" if strong_agree_on else "aligned_or_neutral"}
             )
         elif mode == "early_close":
             if (
@@ -1319,7 +1337,7 @@ class Bot:
                 self.logger.info(
                     f"[CLID OVERSEER {sym}] {mode.upper()} {out['verdict']} ({out['reason']}) "
                     f"dir={d:+d} hyp={hyp} rev={out['revision']} conf={out['confidence']} "
-                    f"disp={disp:+.2f} conv={conv:+.2f} rej={rej:+.2f} ctx={ctx:+.2f} struct={struct:+.2f}"
+                    f"disp={disp:+.2f} conv={conv:+.2f} rej={rej:+.2f} ctx={ctx:+.2f} struct={struct:+.2f} net={factors.get('net', 0.0):+.2f}"
                 )
         return out
 

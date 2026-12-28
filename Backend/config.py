@@ -304,19 +304,21 @@ CLID_OVERSEER_EARLY_ENTRY_COOLDOWN_BARS = _env_int("CLID_OVERSEER_EARLY_ENTRY_CO
 # vetoes use aligned factor < threshold. Unlisted symbols fall back to
 # CLID_OVERSEER_DEFAULT_PROFILE (empty = observe-only / no entry veto).
 CLID_OVERSEER_DEFAULT_PROFILE = _env_str("CLID_OVERSEER_DEFAULT_PROFILE", "")
+# Strong-agree entry gate (Gate D): fire a trade ONLY when CLID's whole reading
+# agrees with the signal direction — aligned hypothesis + aligned net factor > 0
+# + aligned conviction > 0. Looked strong on small partial samples but FAILED on
+# full OOS 2-month US30 (WR 0.750 PF 0.30 vs baseline 0.897/0.66) and flips sign
+# between months -> DISABLED. Kept as an opt-in A/B toggle.
+CLID_OVERSEER_STRONG_AGREE_ENABLED = _env_bool("CLID_OVERSEER_STRONG_AGREE_ENABLED", False)
 CLID_OVERSEER_SYMBOL_RULES = {
-    # XAUUSD: validated robust bundle across May+Jun 2026.
-    "XAUUSD": {"veto": ["v5"], "hold": True},
-    # US100: dynamic whole-reading overseer (case-by-case intelligence using
-    # hypothesis/confidence/revision/factors/context, not one fixed rule).
-    # Passed Mar 2-10 (+2.99R), Apr 1-10 (+2.70R), May (+0.57R) OOS.
-    "US100": {"veto": ["dynamic"], "hold": False},
-    # US500: dynamic whole-reading veto FAILED OOS (May -3.89R, Apr -1.27R,
-    # caught 0/5 losers, vetoed 40 winners) -> observe-only.
-    "US500": {"veto": [], "hold": False},
-    # US30: dynamic veto mixed on small OOS samples (May +1.86R catching -3.04
-    # loser, Apr -0.76R catching 0/1) -> not robust, observe-only.
-    "US30": {"veto": [], "hold": False},
+    # XAUUSD: validated robust bundle across May+Jun 2026 (+8.26R).
+    "XAUUSD": {"veto": ["v5"], "hold": True, "strong_agree": False},
+    # US100: dynamic whole-reading veto passed Mar/Apr/May OOS.
+    "US100": {"veto": ["dynamic"], "hold": False, "strong_agree": False},
+    # US500: dynamic veto failed OOS (caught 0/5 losers) -> observe-only.
+    "US500": {"veto": [], "hold": False, "strong_agree": False},
+    # US30: dynamic veto improved PF 0.66->0.81 across full Apr+May OOS.
+    "US30": {"veto": ["dynamic"], "hold": False, "strong_agree": False},
 }
 # Continuation re-entry ("buy more"): after a PROFITABLE pull trade closes, if
 # the H1 signal is STILL active in that direction and price has RETRACED BACK to
