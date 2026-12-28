@@ -14,6 +14,7 @@ class PositionManager:
         self.in_event: bool = False
         self.open_count: int = 0
         self._closed_tickets: Dict[str, float] = {}
+        self._booked_tickets: Dict[str, float] = {}
         self.closed_history: List[Dict] = []
         self._event_start_ts: Optional[float] = None
         self._db_today_realized: float = 0.0
@@ -25,10 +26,20 @@ class PositionManager:
         ticket = pos_data.get("ticket")
         if ticket is None:
             return
+        tid = str(ticket)
+        now_ts = time.time()
+        self._booked_tickets = {
+            k: v for k, v in self._booked_tickets.items() if now_ts - v < 86400
+        }
+        if (tid in self._booked_tickets or tid in self._closed_tickets
+                or any(str(h.get("ticket")) == tid for h in self.closed_history)):
+            return
+        self._booked_tickets[tid] = now_ts
+        self._closed_tickets[tid] = now_ts
+        closed_at = datetime.utcnow().isoformat()
         entry_time = pos_data.get("time", "")
         if hasattr(entry_time, "isoformat"):
             entry_time = entry_time.isoformat()
-        self._closed_tickets[str(ticket)] = time.time()
         self.closed_history.append({
             "ticket": ticket,
             "type": pos_data.get("type", "UNKNOWN"),
@@ -38,7 +49,7 @@ class PositionManager:
             "profit": pos_data.get("profit", 0),
             "swap": pos_data.get("swap", 0),
             "symbol": pos_data.get("symbol", ""),
-            "closed_at": datetime.utcnow().isoformat(),
+            "closed_at": closed_at,
             "entry_time": entry_time,
             "exit_reason": exit_reason,
             "score": score,
@@ -67,13 +78,19 @@ class PositionManager:
                 "profit": float(pos_data.get("profit", 0) or 0),
                 "swap": float(pos_data.get("swap", 0) or 0),
                 "opened_at": str(entry_time or ""),
-                "closed_at": datetime.utcnow().isoformat(),
+                "closed_at": closed_at,
                 "exit_reason": str(exit_reason or ""),
                 "score": float(score or 0),
                 "balance": float(balance or 0),
             }
             async def _save():
                 try:
+                    existing = await dbm.fetch_one(
+                        "SELECT 1 FROM trade_history WHERE identifier = :identifier AND ticket = :ticket LIMIT 1",
+                        {"identifier": row["identifier"], "ticket": row["ticket"]},
+                    )
+                    if existing:
+                        return
                     await dbm.execute(
                         """INSERT INTO trade_history (identifier,ticket,symbol,direction,volume,entry_price,exit_price,profit,swap,opened_at,closed_at,exit_reason,score,balance)
                            VALUES (:identifier,:ticket,:symbol,:direction,:volume,:entry_price,:exit_price,:profit,:swap,:opened_at,:closed_at,:exit_reason,:score,:balance)
@@ -151,7 +168,7 @@ class PositionManager:
         syms = symbols or list(getattr(cfg, 'SYMBOLS', [cfg.SYMBOL]))
         all_positions = []
         for sym in syms:
-            raw_positions = self.client.get_positions(symbol=sym) or []
+            raw_positions = self.client.get_positions(magic=self.magic, symbol=sym) or []
             for p in raw_positions:
                 p["_symbol_code"] = sym
             all_positions.extend(raw_positions)

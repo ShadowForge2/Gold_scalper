@@ -854,7 +854,7 @@ class CapitalClient:
                             slippage: int = 30) -> Optional[str]:
         epic = self._resolve_epic(symbol)
         reference = str(magic) + ":" + comment if comment else str(magic)
-        positions = self.get_positions(symbol=symbol) or []
+        positions = self.get_positions(magic=magic, symbol=symbol) or []
         for p in positions:
             p_epic = self._resolve_epic(p.get("epic") or p.get("symbol", ""))
             if p_epic != epic:

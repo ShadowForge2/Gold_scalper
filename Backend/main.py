@@ -180,10 +180,11 @@ async def _restore_user_bots():
         seen = set()
         for acct in accounts:
             ident = str(acct.get("identifier") or "").strip().lower()
-            if not ident or ident in seen:
+            key = account_key(ident, bool(acct.get("demo", True)))
+            if not ident or key in seen:
                 continue
-            seen.add(ident)
-            if bot_pool.is_running(account_key(ident, bool(acct.get("demo", True)))):
+            seen.add(key)
+            if bot_pool.is_running(key):
                 continue
             _fire_task(
                 _try_start_user_bot(
@@ -216,8 +217,16 @@ def _closed_today_pnl(state) -> float:
         return 0.0
     today = datetime.utcnow().strftime("%Y-%m-%d")
     total = 0.0
+    seen_tickets = set()
     for t in closed:
-        ca = (t.get("closed_at") or "") if isinstance(t, dict) else ""
+        if not isinstance(t, dict):
+            continue
+        tid = str(t.get("ticket") or "")
+        if tid and tid in seen_tickets:
+            continue
+        if tid:
+            seen_tickets.add(tid)
+        ca = (t.get("closed_at") or "")
         if ca[:10] == today:
             try:
                 total += float(t.get("profit", 0) or 0)

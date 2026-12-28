@@ -145,6 +145,19 @@ def _acct_key(acct: Optional[Dict]) -> str:
     return account_key(str(acct.get("identifier") or ""), bool(acct.get("demo", True)))
 
 
+def _dedup_closed_by_ticket(items):
+    by_ticket = {}
+    for t in items or []:
+        tid = str(t.get("ticket") or "")
+        if not tid or tid.lower() in ("none", "null", "0"):
+            continue
+        ts = str(t.get("closed_at") or t.get("exit_time") or "")
+        prev = by_ticket.get(tid)
+        if prev is None or ts >= str(prev.get("closed_at") or prev.get("exit_time") or ""):
+            by_ticket[tid] = t
+    return list(by_ticket.values())
+
+
 def _clear_mode_session(ident: str, demo: bool) -> None:
     if bot_pool is not None:
         bot_pool.clear_session(account_key(ident, demo))
@@ -1466,6 +1479,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     t for t in closed
                     if 0 < len(str(t.get("closed_at") or t.get("exit_time") or "")) < before
                 ]
+            closed = _dedup_closed_by_ticket(closed)
             closed.sort(key=lambda t: str(t.get("closed_at") or t.get("exit_time") or ""), reverse=True)
             if before:
                 closed = closed[:limit]
@@ -1612,6 +1626,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             closed = list(by_key.values())
         except Exception:
             pass
+        closed = _dedup_closed_by_ticket(closed)
         if not closed:
             return {"trades": 0, "period": period}
         sorted_all = sorted(closed, key=lambda t: str(t.get("closed_at") or t.get("exit_time") or ""))
@@ -1659,14 +1674,14 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             if fd:
                 dep_from = fd
         try:
-            net_dep = await _net_deposits_for(ident, dep_from, now)
+            net_dep = await _net_deposits_for(hist_ident, dep_from, now)
         except Exception:
             net_dep = 0.0
         if from_dt is not None:
             lifetime_profit = sum(float(t.get("profit") or 0) for t in sorted_all)
             dep_from_all = _parse_dt(sorted_all[0].get("closed_at") or "") or (now - timedelta(days=365))
             try:
-                net_dep_all = await _net_deposits_for(ident, dep_from_all, now)
+                net_dep_all = await _net_deposits_for(hist_ident, dep_from_all, now)
             except Exception:
                 net_dep_all = net_dep
             starting = balance - lifetime_profit - net_dep_all
@@ -1832,6 +1847,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         except Exception:
             pass
 
+        closed = _dedup_closed_by_ticket(closed)
         sorted_closed = sorted(closed, key=lambda t: t.get("closed_at") or "")
         if (not sorted_closed or starting <= 0) and balance > 0:
             result = {"points": [{"time": now.isoformat(), "balance": round(float(balance), 2)}]}

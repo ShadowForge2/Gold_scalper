@@ -2494,7 +2494,7 @@ class Bot:
         # while one exists. This fails closed: if we can't reach the broker we
         # skip the entry rather than risk a duplicate.
         try:
-            broker_positions = self.client.get_positions(symbol=sym)
+            broker_positions = self.client.get_positions(magic=self.magic, symbol=sym)
             if broker_positions is None:
                 # get_positions() returns None when the broker state could NOT
                 # be verified (session/API failure) and [] only when a verified
