@@ -195,6 +195,8 @@ services:
         value: "-0.20"
       - key: CLID_OVERSEER_EARLY_ENTRY_COOLDOWN_BARS
         value: "6"
+      - key: CLID_FOLLOW_TRAIL_US30
+        value: "true"
       - key: USD_TO_NGN_RATE
         value: "1500"
       - key: PAYSTACK_SECRET_KEY

@@ -42,6 +42,13 @@ except Exception:
     _HAS_CLID = False
 
 try:
+    from app.clid_follow_trail import ClidFollowTrail
+    _HAS_CLID_FOLLOW_TRAIL = True
+except Exception:
+    ClidFollowTrail = None
+    _HAS_CLID_FOLLOW_TRAIL = False
+
+try:
     from app.pair_scanner import PairScanner
     _HAS_SCANNER = True
 except Exception:
@@ -101,7 +108,12 @@ class Bot:
         # Load per-symbol pull scalper engines. The pull scalper owns entry/exit
         # for every symbol — there is no other strategy path.
         for sym in self.symbols:
-            pull_owns = bool(getattr(cfg, "PULL_ENGINE_ENABLED", {}).get(sym, False)) and _HAS_PULL
+            clid_follow = self._is_clid_follow(sym)
+            pull_owns = (
+                bool(getattr(cfg, "PULL_ENGINE_ENABLED", {}).get(sym, False))
+                and _HAS_PULL
+                and not clid_follow
+            )
 
             self._symbol_states[sym] = self.STATES["IDLE"]
             self._symbol_signals[sym] = None
@@ -111,7 +123,33 @@ class Bot:
 
             # ── Pull-into-H1 scalper engine (owns entry/exit when enabled) ──
             pull_eng = None
-            if pull_owns:
+            if clid_follow:
+                try:
+                    cp = dict(getattr(cfg, "CLID_FOLLOW_TRAIL_PARAMS", {}).get(sym, {}) or {})
+                    pull_eng = ClidFollowTrail(
+                        symbol=sym,
+                        logger=self.logger,
+                        sl_r=float(cp.get("sl_r", 0.8)),
+                        trail_r=float(cp.get("trail_r", 0.3)),
+                        max_hold_bars=int(cp.get("max_hold_bars", 24)),
+                        cadence_min=int(cp.get("cadence_min", 30)),
+                        cadence_offset_min=int(cp.get("cadence_offset_min", 5)),
+                        session=tuple(cp.get("session", (13, 21))),
+                        min_conf=str(cp.get("min_conf", "moderate")),
+                        round_trip_price=float(cp.get("round_trip", 2.0)),
+                        atr_period=int(cp.get("atr_period", 14)),
+                    )
+                    self.logger.info(
+                        f"[{sym}] CLID follow-trail enabled (SL {pull_eng.sl_r}R "
+                        f"trail {pull_eng.trail_r}R max_hold {pull_eng.max_hold_bars} "
+                        f"cadence {pull_eng.cadence_min}m offset {pull_eng.cadence_offset_min}m "
+                        f"session {pull_eng.session_lo}-{pull_eng.session_hi} "
+                        f"min_conf {pull_eng.min_conf} cost {pull_eng.round_trip_price:.2f})"
+                    )
+                except Exception as e:
+                    self.logger.warning(f"[{sym}] CLID follow-trail init failed: {e}")
+                    pull_eng = None
+            elif pull_owns:
                 try:
                     pp = dict(getattr(cfg, "SYMBOL_PULL_PARAMS", {}).get(sym, {}) or {})
                     pull_eng = PullPrevH1Scalper(
@@ -1073,6 +1111,13 @@ class Bot:
             self.logger.debug(f"[NEWS] M5 feed failed: {e}")
 
 
+    def _is_clid_follow(self, sym: str) -> bool:
+        return bool(
+            _HAS_CLID_FOLLOW_TRAIL
+            and getattr(cfg, "CLID_ENABLED", False)
+            and getattr(cfg, "CLID_FOLLOW_TRAIL_ENABLED", {}).get(sym, False)
+        )
+
     def _clid_observe(self, sym: str, data) -> None:
         if not (getattr(cfg, "CLID_ENABLED", False) and _HAS_CLID):
             return
@@ -1618,6 +1663,40 @@ class Bot:
                 f"SL ~{level:.2f} (demo may ignore stopLevel). Trading unprotected."
             )
 
+    def _arm_clid_follow_initial_stop(self, sym: str, ticket, direction: str,
+                                      price: float, atr: float) -> None:
+        if not ticket or not self._is_clid_follow(sym):
+            return
+        eng = self._symbol_pull_engine.get(sym)
+        sl_r = float(getattr(eng, "sl_r", 0.8)) if eng is not None else 0.8
+        if atr <= 0 or price <= 0:
+            return
+        is_long = str(direction).upper() == "BUY"
+        level = price - sl_r * atr if is_long else price + sl_r * atr
+        if level <= 0:
+            return
+        try:
+            ok = self.client.modify_position(ticket, stop_loss=level)
+        except Exception as e:
+            self.logger.warning(f"[{sym}] CLID follow initial stop failed: {e}")
+            return
+        if not ok:
+            self.logger.warning(
+                f"[{sym}] CLID follow initial stop rejected ({level:.2f})"
+            )
+            return
+        applied = self._verify_pull_stop(sym, ticket, level)
+        self._symbol_pull_last_stop[sym] = level
+        if applied:
+            self.logger.signal(
+                f"[{sym}] CLID follow initial SL {sl_r}R & VERIFIED -> {level:.2f}"
+            )
+        else:
+            self.logger.warning(
+                f"[{sym}] CLID follow initial SL VERIFY FAILED — broker returned OK but no "
+                f"SL ~{level:.2f} (demo may ignore stopLevel). Bot-managed trail remains active."
+            )
+
     def _arm_pull_disaster_stop(self, sym: str, ticket, direction: str,
                                 price: float, atr: float) -> None:
         """Arm the wide flash-crash guard right after a pull entry fills."""
@@ -1874,6 +1953,31 @@ class Bot:
         now = time.time()
         if recent is None:
             return None
+        if self._is_clid_follow(sym):
+            if not eng.warm_up(now):
+                return None
+            rd = self._clid_readings.get(sym) or {}
+            try:
+                action = eng.feed(recent, now_ts=now, clid_reading=rd)
+            except Exception as e:
+                self.logger.warning(f"[{sym}] CLID follow-trail eval failed: {e}")
+                return None
+            if action is None or action.get("type") != "enter":
+                return None
+            ft = float((rd.get("factors", {}).get("FOLLOW_THROUGH") or {}).get("value", 0.0))
+            return {
+                "direction": action["direction"],
+                "score": round(min(1.0, abs(ft)), 3),
+                "price": current_price,
+                "candle_open": current_price,
+                "sl": None,
+                "tp1": None,
+                "signal_type": "clid_follow",
+                "atr": eng.atr if eng.atr > 0 else (current_price * 0.001),
+                "high_volatility": False,
+                "bar_time": now,
+                "gate_ok": True,
+            }
         if not eng.warm_up(now) and eng.pending_action() is None:
             return None
         try:
@@ -1952,7 +2056,7 @@ class Bot:
             if sf_key != self._last_signal_found_key or sf_now - self._last_signal_found_time >= 30:
                 self._last_signal_found_key = sf_key
                 self._last_signal_found_time = sf_now
-                sig_type = "PULL"
+                sig_type = "CLID_FOLLOW" if signal.get("signal_type") == "clid_follow" else "PULL"
                 self.logger.signal(
                     f"[{sym}] Signal found: [{sig_type}] {sig_dir} | "
                     f"{sig_type} prediction at ${current_price:.2f} "
@@ -1980,8 +2084,9 @@ class Bot:
             self._current_signal = signal
             self._symbol_signals[sym] = signal
             self.logger.signal(
-                f"[{sym}] Signal triggered: [PULL] {signal.get('direction', 'UNKNOWN')} "
-                f"score={signal['score']:.2f}"
+                f"[{sym}] Signal triggered: "
+                f"[{'CLID_FOLLOW' if signal.get('signal_type') == 'clid_follow' else 'PULL'}] "
+                f"{signal.get('direction', 'UNKNOWN')} score={signal['score']:.2f}"
             )
             await self._execute_entry(signal, symbol_info, symbol=sym)
 
@@ -2176,7 +2281,10 @@ class Bot:
                 action = None
                 if recent is not None:
                     try:
-                        action = eng.feed(recent, now_ts=time.time())
+                        if self._is_clid_follow(sym):
+                            action = eng.feed(recent, now_ts=time.time(), clid_reading=self._clid_readings.get(sym))
+                        else:
+                            action = eng.feed(recent, now_ts=time.time())
                         self._symbol_engine_failures[sym] = 0
                     except Exception as e:
                         self._symbol_engine_failures[sym] = self._symbol_engine_failures.get(sym, 0) + 1
@@ -2203,11 +2311,12 @@ class Bot:
                             return
                 if action is None or action.get("type") != "exit":
                     self._sync_pull_trail_stop(sym, pos)
-                floor_action = self._profit_floor_exit(sym, pos, eng)
-                if floor_action is not None and (action is None or action.get("type") != "exit"):
-                    action = floor_action
+                if not self._is_clid_follow(sym):
+                    floor_action = self._profit_floor_exit(sym, pos, eng)
+                    if floor_action is not None and (action is None or action.get("type") != "exit"):
+                        action = floor_action
                 direction_int = 1 if str(direction).upper() == "BUY" else -1
-                if getattr(cfg, "CLID_OVERSEER_EARLY_CLOSE_ENABLED", False):
+                if not self._is_clid_follow(sym) and getattr(cfg, "CLID_OVERSEER_EARLY_CLOSE_ENABLED", False):
                     ov_early = self._clid_overseer(sym, direction_int, "early_close")
                     if ov_early.get("verdict") == "EARLY_CLOSE":
                         min_bars = int(getattr(cfg, "CLID_OVERSEER_EARLY_MIN_BARS", 1))
@@ -2224,7 +2333,8 @@ class Bot:
                         if allow:
                             action = {"type": "exit", "reason": "clid_early_close"}
                 if (
-                    action is not None
+                    not self._is_clid_follow(sym)
+                    and action is not None
                     and action.get("type") == "exit"
                     and action.get("reason") not in ("clid_early_close", "pump_tip", "signal_flip")
                 ):
@@ -2249,7 +2359,8 @@ class Bot:
                                 f"({ov_hold['reason']}) bar={bar_now}"
                             )
                             self._sync_pull_trail_stop(sym, pos)
-                            self._sync_pull_disaster_stop(sym, pos)
+                            if not self._is_clid_follow(sym):
+                                self._sync_pull_disaster_stop(sym, pos)
                             return
                         self._symbol_clid_hold_start.pop(sym, None)
                     else:
@@ -2301,7 +2412,8 @@ class Bot:
                             return
                     # Still holding: keep the wide disaster stop out of the way
                     # (flash-crash guard only — it must not close a managed trade).
-                    self._sync_pull_disaster_stop(sym, pos)
+                    if not self._is_clid_follow(sym):
+                        self._sync_pull_disaster_stop(sym, pos)
                     return
                 exit_reason = action.get("reason", "pull_exit")
                 self.logger.signal(
@@ -2572,9 +2684,8 @@ class Bot:
             fill_positions = [p for p in self.position_manager.open_positions if p.get("_symbol_code") == sym]
             if fill_positions:
                 actual_fill = fill_positions[0].get("price_open", current_price)
-            if signal.get("signal_type") in ("pull", "clid_early"):
-                # Pull trade: the engine state machine owns all exits from here
-                # (pump / trail / signal-flip), anchored at the ACTUAL fill.
+            if signal.get("signal_type") in ("pull", "clid_early", "clid_follow"):
+                # Engine state machine owns all exits from here, anchored at the ACTUAL fill.
                 pull_eng = self._symbol_pull_engine.get(sym)
                 if pull_eng is not None:
                     if signal.get("signal_type") == "clid_early":
@@ -2584,9 +2695,14 @@ class Bot:
                     self._symbol_pull_entry[sym] = True
                     rd = self._clid_readings.get(sym) or {}
                     self._symbol_clid_entry_bar[sym] = rd.get("last_bar", "")
-                    self._arm_pull_disaster_stop(
-                        sym, ticket, direction, actual_fill, atr_at_entry
-                    )
+                    if signal.get("signal_type") == "clid_follow":
+                        self._arm_clid_follow_initial_stop(
+                            sym, ticket, direction, actual_fill, atr_at_entry
+                        )
+                    else:
+                        self._arm_pull_disaster_stop(
+                            sym, ticket, direction, actual_fill, atr_at_entry
+                        )
                 else:
                     self._symbol_pull_entry[sym] = False
             self.logger.info(
@@ -2600,7 +2716,7 @@ class Bot:
             )
         else:
             self._symbol_states[sym] = self.STATES["IDLE"]
-            if signal.get("signal_type") in ("pull", "clid_early"):
+            if signal.get("signal_type") in ("pull", "clid_early", "clid_follow"):
                 pull_eng = self._symbol_pull_engine.get(sym)
                 if pull_eng is not None:
                     pull_eng.cancel_entry()

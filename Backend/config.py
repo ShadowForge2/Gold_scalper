@@ -320,6 +320,25 @@ CLID_OVERSEER_SYMBOL_RULES = {
     # US30: dynamic veto improved PF 0.66->0.81 across full Apr+May OOS.
     "US30": {"veto": ["dynamic"], "hold": False, "strong_agree": False},
 }
+CLID_FOLLOW_TRAIL_ENABLED = {
+    "US30": _env_bool("CLID_FOLLOW_TRAIL_US30", True),
+}
+CLID_FOLLOW_TRAIL_PARAMS = {
+    "US30": {
+        "sl_r": _env_float("CLID_FOLLOW_TRAIL_SL_R_US30", 0.8),
+        "trail_r": _env_float("CLID_FOLLOW_TRAIL_TRAIL_R_US30", 0.3),
+        "max_hold_bars": _env_int("CLID_FOLLOW_TRAIL_MAX_HOLD_US30", 24),
+        "cadence_min": _env_int("CLID_FOLLOW_TRAIL_CADENCE_US30", 30),
+        "cadence_offset_min": _env_int("CLID_FOLLOW_TRAIL_OFFSET_US30", 5),
+        "session": (
+            _env_int("CLID_FOLLOW_TRAIL_SESSION_START_US30", 13),
+            _env_int("CLID_FOLLOW_TRAIL_SESSION_END_US30", 21),
+        ),
+        "min_conf": _env_str("CLID_FOLLOW_TRAIL_MIN_CONF_US30", "moderate"),
+        "round_trip": _env_float("CLID_FOLLOW_TRAIL_COST_US30", 2.0),
+        "atr_period": _env_int("CLID_FOLLOW_TRAIL_ATR_PERIOD_US30", 14),
+    },
+}
 # Continuation re-entry ("buy more"): after a PROFITABLE pull trade closes, if
 # the H1 signal is STILL active in that direction and price has RETRACED BACK to
 # (or beyond) the closed trade's entry (e.g. long closed after 100 -> 110, price

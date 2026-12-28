@@ -427,6 +427,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             },
             "pull_params": pull_params,
             "pull_auto_tune_enabled": bool(getattr(cfg, "PULL_AUTO_TUNE_ENABLED", True)),
+            "clid_follow_trail_enabled": {
+                sym: bool((getattr(cfg, "CLID_FOLLOW_TRAIL_ENABLED", {}) or {}).get(sym, False))
+                for sym in symbols
+            },
+            "clid_follow_trail_params": getattr(cfg, "CLID_FOLLOW_TRAIL_PARAMS", {}),
         }
 
     @app.api_route("/health", methods=["GET", "HEAD"])
