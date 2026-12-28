@@ -197,6 +197,12 @@ services:
         value: "6"
       - key: CLID_FOLLOW_TRAIL_US30
         value: "true"
+      - key: CLID_FOLLOW_TRAIL_US100
+        value: "true"
+      - key: CLID_FOLLOW_TRAIL_US500
+        value: "true"
+      - key: CLID_FOLLOW_TRAIL_SIZE_BY_SL
+        value: "true"
       - key: USD_TO_NGN_RATE
         value: "1500"
       - key: PAYSTACK_SECRET_KEY

@@ -322,9 +322,13 @@ CLID_OVERSEER_SYMBOL_RULES = {
 }
 CLID_FOLLOW_TRAIL_ENABLED = {
     "US30": _env_bool("CLID_FOLLOW_TRAIL_US30", True),
+    "US100": _env_bool("CLID_FOLLOW_TRAIL_US100", True),
+    "US500": _env_bool("CLID_FOLLOW_TRAIL_US500", True),
 }
+CLID_FOLLOW_TRAIL_SIZE_BY_SL = _env_bool("CLID_FOLLOW_TRAIL_SIZE_BY_SL", True)
 CLID_FOLLOW_TRAIL_PARAMS = {
     "US30": {
+        "direction_mode": "clid_ft",
         "sl_r": _env_float("CLID_FOLLOW_TRAIL_SL_R_US30", 0.8),
         "trail_r": _env_float("CLID_FOLLOW_TRAIL_TRAIL_R_US30", 0.3),
         "max_hold_bars": _env_int("CLID_FOLLOW_TRAIL_MAX_HOLD_US30", 24),
@@ -337,6 +341,40 @@ CLID_FOLLOW_TRAIL_PARAMS = {
         "min_conf": _env_str("CLID_FOLLOW_TRAIL_MIN_CONF_US30", "moderate"),
         "round_trip": _env_float("CLID_FOLLOW_TRAIL_COST_US30", 2.0),
         "atr_period": _env_int("CLID_FOLLOW_TRAIL_ATR_PERIOD_US30", 14),
+    },
+    "US100": {
+        "direction_mode": "mom6",
+        "sl_r": _env_float("CLID_FOLLOW_TRAIL_SL_R_US100", 2.0),
+        "trail_r": _env_float("CLID_FOLLOW_TRAIL_TRAIL_R_US100", 0.3),
+        "max_hold_bars": _env_int("CLID_FOLLOW_TRAIL_MAX_HOLD_US100", 24),
+        "cadence_min": _env_int("CLID_FOLLOW_TRAIL_CADENCE_US100", 30),
+        "cadence_offset_min": _env_int("CLID_FOLLOW_TRAIL_OFFSET_US100", 5),
+        "session": (
+            _env_int("CLID_FOLLOW_TRAIL_SESSION_START_US100", 13),
+            _env_int("CLID_FOLLOW_TRAIL_SESSION_END_US100", 21),
+        ),
+        "min_conf": _env_str("CLID_FOLLOW_TRAIL_MIN_CONF_US100", "moderate"),
+        "round_trip": _env_float("CLID_FOLLOW_TRAIL_COST_US100", 2.0),
+        "atr_period": _env_int("CLID_FOLLOW_TRAIL_ATR_PERIOD_US100", 14),
+        "mom_bars": _env_int("CLID_FOLLOW_TRAIL_MOM_BARS_US100", 6),
+        "mom_th": _env_float("CLID_FOLLOW_TRAIL_MOM_TH_US100", 0.25),
+    },
+    "US500": {
+        "direction_mode": "mom6",
+        "sl_r": _env_float("CLID_FOLLOW_TRAIL_SL_R_US500", 4.0),
+        "trail_r": _env_float("CLID_FOLLOW_TRAIL_TRAIL_R_US500", 0.2),
+        "max_hold_bars": _env_int("CLID_FOLLOW_TRAIL_MAX_HOLD_US500", 48),
+        "cadence_min": _env_int("CLID_FOLLOW_TRAIL_CADENCE_US500", 30),
+        "cadence_offset_min": _env_int("CLID_FOLLOW_TRAIL_OFFSET_US500", 5),
+        "session": (
+            _env_int("CLID_FOLLOW_TRAIL_SESSION_START_US500", 13),
+            _env_int("CLID_FOLLOW_TRAIL_SESSION_END_US500", 21),
+        ),
+        "min_conf": _env_str("CLID_FOLLOW_TRAIL_MIN_CONF_US500", "moderate"),
+        "round_trip": _env_float("CLID_FOLLOW_TRAIL_COST_US500", 0.8),
+        "atr_period": _env_int("CLID_FOLLOW_TRAIL_ATR_PERIOD_US500", 14),
+        "mom_bars": _env_int("CLID_FOLLOW_TRAIL_MOM_BARS_US500", 6),
+        "mom_th": _env_float("CLID_FOLLOW_TRAIL_MOM_TH_US500", 0.25),
     },
 }
 # Continuation re-entry ("buy more"): after a PROFITABLE pull trade closes, if

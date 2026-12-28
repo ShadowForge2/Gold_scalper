@@ -11,7 +11,8 @@ class ClidFollowTrail:
     def __init__(self, symbol, logger, sl_r=0.8, trail_r=0.3,
                  max_hold_bars=24, cadence_min=30, cadence_offset_min=5,
                  session=(13, 21), min_conf="moderate", round_trip_price=2.0,
-                 atr_period=14):
+                 atr_period=14, direction_mode="clid_ft", mom_bars=6,
+                 mom_th=0.25):
         self.symbol = symbol
         self.logger = logger
         self.sl_r = float(sl_r)
@@ -23,6 +24,9 @@ class ClidFollowTrail:
         self.min_conf = str(min_conf).lower()
         self.round_trip_price = float(round_trip_price)
         self.atr_period = int(atr_period)
+        self.direction_mode = str(direction_mode).lower()
+        self.mom_bars = int(mom_bars)
+        self.mom_th = float(mom_th)
         self.atr = 0.0
         self.daily_r = 0.0
         self.in_position = False
@@ -133,7 +137,7 @@ class ClidFollowTrail:
     def _arm_exit(self, reason, level):
         self._pending = {"type": "exit", "reason": reason, "level": float(level)}
 
-    def _entry_action(self, ts, bar, clid_reading):
+    def _entry_action(self, ts, bar, clid_reading, p=None):
         slot = ts.strftime("%Y-%m-%d %H:%M")
         if slot == self._last_entry_slot:
             return self._pending_clid
@@ -142,6 +146,22 @@ class ClidFollowTrail:
             return None
         if (ts.minute % self.cadence_min) != (self.cadence_offset_min % self.cadence_min):
             return None
+        atr = float(bar.get("atr", 0.0))
+        if not math.isfinite(atr) or atr <= 0:
+            return None
+        if self.direction_mode == "mom6":
+            if p is None or p < self.mom_bars:
+                return None
+            m = (float(self._m5["close"].iloc[p]) - float(self._m5["close"].iloc[p - self.mom_bars])) / atr
+            if not math.isfinite(m) or abs(m) < self.mom_th:
+                return None
+            return {
+                "direction": "BUY" if m > 0 else "SELL",
+                "atr": atr,
+                "conf": "",
+                "ft": 0.0,
+                "bar": slot,
+            }
         if not clid_reading or str(clid_reading.get("last_bar", "")) != slot:
             return None
         conf = str(clid_reading.get("confidence", "")).lower()
@@ -149,9 +169,6 @@ class ClidFollowTrail:
             return None
         ft = float((clid_reading.get("factors", {}).get("FOLLOW_THROUGH") or {}).get("value", 0.0))
         if not math.isfinite(ft) or ft == 0.0:
-            return None
-        atr = float(bar.get("atr", 0.0))
-        if not math.isfinite(atr) or atr <= 0:
             return None
         di = 1 if ft > 0 else -1
         return {
@@ -210,7 +227,7 @@ class ClidFollowTrail:
                 return self._pending_clid
             self._last_bar = idx[hi - 1]
             for j in range(lo, hi):
-                cand = self._entry_action(idx[j], self._m5.iloc[j], clid_reading)
+                cand = self._entry_action(idx[j], self._m5.iloc[j], clid_reading, p=j)
                 if cand is not None:
                     self._pending_clid = cand
                     return {"type": "enter", "direction": cand["direction"]}

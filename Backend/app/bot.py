@@ -138,10 +138,13 @@ class Bot:
                         min_conf=str(cp.get("min_conf", "moderate")),
                         round_trip_price=float(cp.get("round_trip", 2.0)),
                         atr_period=int(cp.get("atr_period", 14)),
+                        direction_mode=str(cp.get("direction_mode", "clid_ft")),
+                        mom_bars=int(cp.get("mom_bars", 6)),
+                        mom_th=float(cp.get("mom_th", 0.25)),
                     )
                     self.logger.info(
-                        f"[{sym}] CLID follow-trail enabled (SL {pull_eng.sl_r}R "
-                        f"trail {pull_eng.trail_r}R max_hold {pull_eng.max_hold_bars} "
+                        f"[{sym}] CLID follow-trail enabled (mode {pull_eng.direction_mode} "
+                        f"SL {pull_eng.sl_r}R trail {pull_eng.trail_r}R max_hold {pull_eng.max_hold_bars} "
                         f"cadence {pull_eng.cadence_min}m offset {pull_eng.cadence_offset_min}m "
                         f"session {pull_eng.session_lo}-{pull_eng.session_hi} "
                         f"min_conf {pull_eng.min_conf} cost {pull_eng.round_trip_price:.2f})"
@@ -2561,8 +2564,14 @@ class Bot:
         risk_amount = balance * risk_pct
         atr_at_entry = signal.get("atr", 0)
         contract_size = fresh_info.get("contract_size", 1) or 1
+        sl_divisor = 1.0
+        if self._is_clid_follow(sym) and getattr(cfg, "CLID_FOLLOW_TRAIL_SIZE_BY_SL", True):
+            ft_eng = self._symbol_pull_engine.get(sym)
+            sl_r = float(getattr(ft_eng, "sl_r", 1.0)) if ft_eng is not None else 1.0
+            if sl_r > 0:
+                sl_divisor = sl_r
         if atr_at_entry > 0 and contract_size > 0:
-            lot = risk_amount / (atr_at_entry * contract_size)
+            lot = risk_amount / (atr_at_entry * sl_divisor * contract_size)
         else:
             lot = cfg.LOT_SIZE
         vol_step = max(fresh_info.get("volume_step", cfg.LOT_STEP) or cfg.LOT_STEP, cfg.LOT_STEP)
