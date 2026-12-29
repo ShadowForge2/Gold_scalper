@@ -1610,7 +1610,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if before:
             before_norm = _norm_ts(before)
             closed = [t for t in closed if _norm_ts(t.get("closed_at")) < before_norm]
-        closed.sort(key=lambda t: str(t.get("closed_at") or ""), reverse=True)
+        closed.sort(key=lambda t: _norm_ts(t.get("closed_at")), reverse=True)
         if before or not since:
             closed = closed[:limit]
 
@@ -1656,7 +1656,7 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 "balance": t.get("balance", 0),
                 "estimated": bool(t.get("estimated", False)),
             })
-        ret_ts = [str(t.get("closed_at")) for t in closed if t.get("closed_at")]
+        ret_ts = [_norm_ts(t.get("closed_at")) for t in closed if _norm_ts(t.get("closed_at"))]
         if before:
             cursor = min(ret_ts) if ret_ts else _norm_ts(before)
         else:
@@ -1934,11 +1934,16 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         now = datetime.utcnow()
 
         def _zts(v):
+            if isinstance(v, datetime):
+                dt = v.astimezone(timezone.utc).replace(tzinfo=None) if v.tzinfo is not None else v
+                return dt.isoformat() + "Z"
             s = str(v or "").strip()
             if not s:
                 return now.isoformat() + "Z"
             if s.endswith(("Z", "z")):
-                return s
+                s = s[:-1]
+            if " " in s and "T" not in s:
+                s = s.replace(" ", "T", 1)
             return s + "Z"
 
         snap_rows = []
@@ -1990,6 +1995,25 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 for k in sorted(bucket.keys()):
                     ts, val = bucket[k]
                     pts.append({"time": _zts(datetime(ts.year, ts.month, ts.day)), "balance": round(float(val or 0), 2)})
+            elif period in ("today", "24h"):
+                from_dt = (now.replace(hour=0, minute=0, second=0, microsecond=0)
+                           if period == "today" else now - timedelta(hours=24))
+                raw_pts = []
+                first_before = None
+                for r in rows:
+                    d = dict(r)
+                    ts = _parse_dt(d.get("ts"))
+                    if not ts:
+                        continue
+                    val = d.get("equity") if d.get("equity") is not None else d.get("balance")
+                    if ts < from_dt:
+                        first_before = (ts, val)
+                        continue
+                    raw_pts.append((ts, val))
+                if first_before and raw_pts:
+                    pts.append({"time": _zts(first_before[0]), "balance": round(float(first_before[1] or 0), 2)})
+                for ts, val in raw_pts:
+                    pts.append({"time": _zts(ts), "balance": round(float(val or 0), 2)})
             else:
                 bucket = {}
                 for r in rows:
@@ -2096,6 +2120,21 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 points.append({"time": _zts(month_start), "balance": round(balance_at_start, 2)})
             for d in sorted(daily.keys()):
                 points.append({"time": d + "T00:00:00Z", "balance": daily[d]})
+        elif period in ("today", "24h"):
+            from_dt = (now.replace(hour=0, minute=0, second=0, microsecond=0)
+                       if period == "today" else now - timedelta(hours=24))
+            running = float(starting)
+            anchor_added = False
+            for t in sorted_closed:
+                dt = _parse_dt(t.get("closed_at") or t.get("exit_time"))
+                prof = float(t.get("profit", 0) or 0)
+                running += prof
+                if dt is None or dt < from_dt:
+                    continue
+                if not anchor_added:
+                    points.append({"time": _zts(from_dt), "balance": round(running - prof, 2)})
+                    anchor_added = True
+                points.append({"time": _zts(t.get("closed_at", "")), "balance": round(running, 2)})
         else:
             points.append({"time": _zts(sorted_closed[0].get("closed_at", "")), "balance": round(starting, 2)})
             running = starting
