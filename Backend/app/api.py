@@ -6,7 +6,7 @@ import os
 import re
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
 from fastapi import FastAPI, Header, Query, Request
@@ -47,6 +47,9 @@ import config as cfg
 
 import logging
 logger = logging.getLogger("GoldScalper")
+
+_APP_BOT_POOL = None
+_GENERIC_EXIT_REASONS = {"", "closed", "position_closed", "external_close", "grace_timeout", "engine_missing", "broker_closed", "closed_verified_absent"}
 
 INVALID_CREDENTIALS_MESSAGE = "Invalid credentials. Update your API key and password."
 RESTORE_INVALID_CREDENTIALS_MESSAGE = "Account restore failed: invalid credentials. Consider changing your API key."
@@ -117,6 +120,32 @@ def sanitize_account(acct: Dict) -> Dict:
     return clean
 
 
+def _norm_ts(val) -> str:
+    if val is None or val == "":
+        return ""
+    if isinstance(val, datetime):
+        dt = val
+    else:
+        s = str(val).strip()
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+        except ValueError:
+            dt = None
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y/%m/%d %H:%M:%S"):
+                try:
+                    dt = datetime.strptime(s[:19], fmt)
+                    break
+                except ValueError:
+                    continue
+            if dt is None:
+                return str(val)
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt.isoformat()
+
+
 def _pick_account(dev: Optional[Dict], identifier: str = None, prefer_demo: Optional[bool] = None) -> Optional[Dict]:
     accts = (dev or {}).get("accounts") or []
     if not accts:
@@ -133,6 +162,15 @@ def _pick_account(dev: Optional[Dict], identifier: str = None, prefer_demo: Opti
         for a in accts:
             if a.get("active"):
                 return a
+        return accts[0]
+    pool = _APP_BOT_POOL
+    if pool is not None:
+        for a in accts:
+            try:
+                if pool.is_running(_acct_key(a)):
+                    return a
+            except Exception:
+                continue
     for a in accts:
         if a.get("active"):
             return a
@@ -146,21 +184,91 @@ def _acct_key(acct: Optional[Dict]) -> str:
 
 
 def _dedup_closed_by_ticket(items):
-    by_ticket = {}
-    for t in items or []:
-        tid = str(t.get("ticket") or "")
-        if not tid or tid.lower() in ("none", "null", "0"):
+    by_ticket: Dict[str, Dict] = {}
+    for raw in items or []:
+        if not isinstance(raw, dict):
             continue
-        ts = str(t.get("closed_at") or t.get("exit_time") or "")
+        t = dict(raw)
+        tid_raw = str(t.get("ticket") or "").strip()
+        if not tid_raw or tid_raw.lower() in ("none", "null", "0"):
+            continue
+        tid = tid_raw[2:] if tid_raw[:2].lower() == "p_" else tid_raw
+        closed_iso = _norm_ts(t.get("closed_at") or t.get("exit_time"))
+        opened_iso = _norm_ts(t.get("entry_time") or t.get("opened_at"))
+        est = bool(t.get("estimated", False))
+        it_prof = float(t.get("profit") if t.get("profit") is not None else (t.get("pnl") or 0) or 0)
+        it_exit = float(t.get("exit_price") or 0)
+        it_entry = float(t.get("entry_price") or 0)
+        it_vol = float(t.get("volume") if t.get("volume") is not None else (t.get("lot") or 0) or 0)
+        direction = str(t.get("direction") or t.get("type") or "").upper()
+        sym = str(t.get("_symbol_code") or t.get("symbol") or "")
+        reason = str(t.get("exit_reason") or "")
+
+        norm = {
+            "ticket": tid,
+            "type": direction or "BUY",
+            "direction": direction or "BUY",
+            "volume": it_vol,
+            "entry_price": it_entry,
+            "exit_price": it_exit,
+            "profit": it_prof,
+            "swap": float(t.get("swap") or 0),
+            "symbol": sym,
+            "closed_at": closed_iso,
+            "entry_time": opened_iso,
+            "opened_at": opened_iso,
+            "exit_time": closed_iso,
+            "exit_reason": reason,
+            "score": float(t.get("score") or 0),
+            "balance": float(t.get("balance") or 0),
+            "estimated": est,
+            "_exit_conf": not est,
+        }
         prev = by_ticket.get(tid)
-        if prev is None or ts >= str(prev.get("closed_at") or prev.get("exit_time") or ""):
-            by_ticket[tid] = t
-    return list(by_ticket.values())
+        if prev is None:
+            by_ticket[tid] = norm
+            continue
+        if norm["volume"]:
+            prev["volume"] = norm["volume"]
+        if norm["entry_price"]:
+            prev["entry_price"] = norm["entry_price"]
+        if norm["opened_at"]:
+            prev["opened_at"] = norm["opened_at"]
+            prev["entry_time"] = norm["opened_at"]
+        if norm["symbol"]:
+            prev["symbol"] = norm["symbol"]
+        if norm["direction"]:
+            prev["direction"] = norm["direction"]
+            prev["type"] = norm["direction"]
+        if norm["balance"]:
+            prev["balance"] = norm["balance"]
+        if norm["score"]:
+            prev["score"] = norm["score"]
+        if norm["exit_price"] and (not est or not prev.get("exit_price") or prev.get("estimated", True)):
+            prev["exit_price"] = norm["exit_price"]
+        if not est:
+            prev["profit"] = norm["profit"]
+            prev["estimated"] = False
+        elif prev.get("estimated", True):
+            prev["profit"] = norm["profit"]
+        old_r = str(prev.get("exit_reason") or "").strip()
+        new_r = reason.strip()
+        if new_r and (not old_r or (old_r.lower() in _GENERIC_EXIT_REASONS and new_r.lower() not in _GENERIC_EXIT_REASONS)):
+            prev["exit_reason"] = new_r
+        if norm["closed_at"] and (not prev.get("closed_at") or (norm["_exit_conf"] and not prev.get("_exit_conf"))):
+            prev["closed_at"] = norm["closed_at"]
+            prev["exit_time"] = norm["closed_at"]
+        if norm["_exit_conf"]:
+            prev["_exit_conf"] = True
+    out = list(by_ticket.values())
+    for r in out:
+        r.pop("_exit_conf", None)
+    return out
 
 
 def _clear_mode_session(ident: str, demo: bool) -> None:
-    if bot_pool is not None:
-        bot_pool.clear_session(account_key(ident, demo))
+    if _APP_BOT_POOL is not None:
+        _APP_BOT_POOL.clear_session(account_key(ident, demo))
 
 
 def _validate_capital_credentials(api_key: str, ident: str, password: str, demo: bool):
@@ -257,7 +365,7 @@ async def _push_live_subscription_notice(ident: str, sub: Dict) -> None:
 # Returns the last cached response silently when exceeded — never shows
 # an error to the user.
 _POLL_WINDOW_SECONDS = int(os.environ.get("POLL_WINDOW_SECONDS", "10"))
-_POLL_MAX_REQUESTS = int(os.environ.get("POLL_MAX_REQUESTS", "15"))
+_POLL_MAX_REQUESTS = int(os.environ.get("POLL_MAX_REQUESTS", "30"))
 _SESSION_CACHE_TTL = float(os.environ.get("SESSION_CACHE_TTL_SECONDS", "86400"))
 _SESSION_CACHE_MAX = int(os.environ.get("SESSION_CACHE_MAX_ENTRIES", "2000"))
 _poll_windows: Dict[str, deque] = {}
@@ -344,6 +452,9 @@ def _fire_async(coro):
 
 
 def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> FastAPI:
+    global _APP_BOT_POOL
+    if bot_pool is not None:
+        _APP_BOT_POOL = bot_pool
     app = FastAPI(title="Gold Scalper", version="2.0.0")
 
     @app.exception_handler(Exception)
@@ -1322,11 +1433,13 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             return {"running": False, "state": None}
         acct = _pick_account(dev)
         bot_key = _acct_key(acct)
+        running = await asyncio.to_thread(bot_pool.is_running, bot_key) or False
         state = await asyncio.to_thread(bot_pool.get_state, bot_key)
         if state is None:
-            return {"running": False, "state": None}
-        running = await asyncio.to_thread(bot_pool.is_running, bot_key) or False
-        result = {**state, "running": running}
+            if not running:
+                return {"running": False, "state": None}
+            state = {"bot": {}, "account": {}, "positions": {"positions": [], "open_count": 0}, "state": "IDLE"}
+        result = {**state, "running": bool(running), "server_time": datetime.utcnow().isoformat() + "Z"}
         _poll_store(_poll_rate_key(request, device_id), result)
         return result
 
@@ -1460,112 +1573,98 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not _db_ok():
             return _no_db()
         did = device_id or "unknown"
-        if bot_pool is None:
-            return {"trades": []}
         dev = await get_device(did)
         if not dev or not dev.get("accounts"):
-            return {"trades": []}
+            return {"trades": [], "cursor": since or ""}
         acct = _pick_account(dev)
         hist_ident = _acct_key(acct)
-        state = bot_pool.get_state(hist_ident)
-        trades = []
-        closed = []
-        if state and state.get("bot"):
-            bot_data = state["bot"]
-            acct_data = state.get("account", {})
-            balance = acct_data.get("balance", 0) if isinstance(acct_data, dict) else 0
-            signal = bot_data.get("signal", {}) or {}
-            pm = bot_data.get("positions", {})
-            positions = pm.get("positions", []) if isinstance(pm, dict) else []
-            if not before:
-                for pos in positions:
-                    time_val = pos.get("time", "")
-                    if hasattr(time_val, "isoformat"):
-                        time_val = time_val.isoformat()
-                    trades.append({
-                        "entry_time": time_val,
-                        "direction": pos.get("type", "BUY"),
-                        "lot": pos.get("volume", 0),
-                        "entry_price": pos.get("price_open", 0),
-                        "current_price": pos.get("price_current", 0),
-                        "exit_time": None,
-                        "exit_price": None,
-                        "pnl": pos.get("profit", 0),
-                        "ticket": pos.get("ticket", 0),
-                        "symbol": pos.get("symbol", ""),
-                        "score": signal.get("score", 0),
-                        "exit_reason": "",
-                        "balance": balance,
-                    })
-            closed = bot_data.get("closed_trades", []) or []
-            # Merge persisted long-term history (survives restarts).
-            try:
-                sql = """SELECT ticket,symbol,direction,volume,entry_price,exit_price,profit,swap,opened_at,closed_at,exit_reason,score,balance
-                       FROM trade_history WHERE identifier = :id"""
-                params = {"id": hist_ident}
-                if since:
-                    sql += " AND closed_at > :since"
-                    params["since"] = since
-                if before:
-                    sql += " AND closed_at < :before"
-                    params["before"] = before
-                sql += " ORDER BY closed_at DESC LIMIT :lim"
-                params["lim"] = limit
-                rows = await db_mod.fetch_all(sql, params)
-                def _closed_ts(item):
-                    return str(item.get("closed_at") or item.get("exit_time") or "")
+        state = await asyncio.to_thread(bot_pool.get_state, hist_ident) if bot_pool is not None else None
+        state = state or {}
+        bot_data = state.get("bot") or {}
+        acct_data = state.get("account") or {}
+        balance = acct_data.get("balance", 0) if isinstance(acct_data, dict) else 0
+        signal = bot_data.get("signal", {}) or {}
+        pm = bot_data.get("positions") or {}
+        positions = pm.get("positions", []) if isinstance(pm, dict) else []
+        memory_closed = bot_data.get("closed_trades") or []
 
-                by_key = {str(t.get('ticket')) + '|' + _closed_ts(t): t for t in closed}
-                for r in rows or []:
-                    d = dict(r)
-                    key = str(d.get('ticket')) + '|' + _closed_ts(d)
-                    if key not in by_key:
-                        d.setdefault('type', d.get('direction'))
-                        by_key[key] = d
-                closed = list(by_key.values())
-            except Exception:
-                pass
-            if since:
-                closed = [
-                    t for t in closed
-                    if str(t.get("closed_at") or t.get("exit_time") or "") > since
-                ]
-            if before:
-                closed = [
-                    t for t in closed
-                    if 0 < len(str(t.get("closed_at") or t.get("exit_time") or "")) < before
-                ]
-            closed = _dedup_closed_by_ticket(closed)
-            closed.sort(key=lambda t: str(t.get("closed_at") or t.get("exit_time") or ""), reverse=True)
-            if before:
-                closed = closed[:limit]
-            for t in closed:
-                closed_at = t.get("closed_at") or t.get("exit_time") or ""
-                trades.append({
-                    "entry_time": t.get("entry_time") or t.get("opened_at") or "",
-                    "direction": t.get("type", "BUY"),
-                    "lot": t.get("volume", 0),
-                    "entry_price": t.get("entry_price", 0),
-                    "current_price": None,
-                    "exit_time": closed_at,
-                    "exit_price": t.get("exit_price", 0),
-                    "pnl": t.get("profit", 0),
-                    "ticket": t.get("ticket", ""),
-                    "symbol": t.get("symbol", ""),
-                    "score": t.get("score", 0),
-                    "exit_reason": t.get("exit_reason", ""),
-                    "balance": t.get("balance", 0),
-                })
+        db_items = []
+        try:
+            rows = await db_mod.fetch_all(
+                """SELECT ticket,symbol,direction,volume,entry_price,exit_price,profit,swap,opened_at,closed_at,exit_reason,score,balance
+                   FROM trade_history WHERE identifier = :id ORDER BY closed_at DESC LIMIT 2000""",
+                {"id": hist_ident},
+            ) or []
+            for r in rows:
+                d = dict(r)
+                d["type"] = d.get("direction")
+                d["estimated"] = False
+                db_items.append(d)
+        except Exception as exc:
+            logger.warning("Failed to load trade_history for %s: %s", hist_ident, exc)
+
+        closed = _dedup_closed_by_ticket([*db_items, *memory_closed])
+        if since:
+            since_norm = _norm_ts(since)
+            closed = [t for t in closed if _norm_ts(t.get("closed_at")) > since_norm]
         if before:
-            ts_list = [str(t.get("closed_at") or t.get("exit_time") or "") for t in closed if t.get("closed_at") or t.get("exit_time")]
-            cursor = min(ts_list) if ts_list else before
+            before_norm = _norm_ts(before)
+            closed = [t for t in closed if _norm_ts(t.get("closed_at")) < before_norm]
+        closed.sort(key=lambda t: str(t.get("closed_at") or ""), reverse=True)
+        if before or not since:
+            closed = closed[:limit]
+
+        closed_ticket_ids = {str(t.get("ticket")) for t in closed}
+        trades = []
+        if not before:
+            for pos in positions:
+                tid_str = str(pos.get("ticket") or "")
+                if tid_str and tid_str in closed_ticket_ids:
+                    continue
+                opened_iso = _norm_ts(pos.get("time") or pos.get("entry_time") or pos.get("opened_at"))
+                trades.append({
+                    "entry_time": opened_iso,
+                    "direction": pos.get("type", "BUY"),
+                    "lot": pos.get("volume", 0),
+                    "entry_price": pos.get("price_open", 0),
+                    "current_price": pos.get("price_current", 0),
+                    "exit_time": None,
+                    "exit_price": None,
+                    "pnl": pos.get("profit", 0),
+                    "ticket": str(pos.get("ticket", "")),
+                    "symbol": pos.get("_symbol_code") or pos.get("symbol", ""),
+                    "score": signal.get("score", 0),
+                    "exit_reason": "",
+                    "balance": balance,
+                    "estimated": False,
+                })
+        for t in closed:
+            closed_at = t.get("closed_at") or t.get("exit_time") or ""
+            trades.append({
+                "entry_time": t.get("entry_time") or t.get("opened_at") or "",
+                "direction": t.get("direction") or t.get("type", "BUY"),
+                "lot": t.get("volume", 0),
+                "entry_price": t.get("entry_price", 0),
+                "current_price": None,
+                "exit_time": closed_at,
+                "exit_price": t.get("exit_price", 0),
+                "pnl": t.get("profit", 0),
+                "ticket": str(t.get("ticket", "")),
+                "symbol": t.get("symbol", ""),
+                "score": t.get("score", 0),
+                "exit_reason": t.get("exit_reason", ""),
+                "balance": t.get("balance", 0),
+                "estimated": bool(t.get("estimated", False)),
+            })
+        ret_ts = [str(t.get("closed_at")) for t in closed if t.get("closed_at")]
+        if before:
+            cursor = min(ret_ts) if ret_ts else _norm_ts(before)
         else:
-            cursor = since or ""
-            for t in closed:
-                ts = str(t.get("closed_at") or t.get("exit_time") or "")
+            cursor = _norm_ts(since) if since else ""
+            for ts in ret_ts:
                 if ts > cursor:
                     cursor = ts
-        result = {"trades": trades, "cursor": cursor}
+        result = {"trades": trades, "cursor": cursor, "server_time": datetime.utcnow().isoformat() + "Z"}
         _poll_store(_poll_rate_key(request, device_id), result)
         return result
 
@@ -1624,7 +1723,13 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         if not s:
             return None
         try:
-            return datetime.fromisoformat(str(s).replace("Z", "+00:00")).replace(tzinfo=None)
+            raw = str(s).strip()
+            if raw.endswith(("Z", "z")):
+                raw = raw[:-1] + "+00:00"
+            dt = datetime.fromisoformat(raw)
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+            return dt
         except Exception:
             return None
 
@@ -1648,17 +1753,27 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         period: str = Query("all"),
         device_id: str = Header(None, alias="X-Device-Id"),
     ):
+        cached = await _poll_check(request, device_id)
+        if cached is not None:
+            return cached
+        rk = _poll_rate_key(request, device_id)
+
+        def _ok(res):
+            _poll_store(rk, res)
+            return res
+
         if not _db_ok():
             return _no_db()
         did = device_id or "unknown"
-        if bot_pool is None:
-            return {"trades": 0}
         dev = await get_device(did)
         if not dev or not dev.get("accounts"):
-            return {"trades": 0}
+            return _ok({"trades": 0, "period": period})
         acct = _pick_account(dev)
         hist_ident = _acct_key(acct)
-        state = bot_pool.get_state(hist_ident) or {}
+        ident = str(acct.get("identifier") or "") or hist_ident
+        state = {}
+        if bot_pool is not None:
+            state = (await asyncio.to_thread(bot_pool.get_state, hist_ident)) or {}
         bot_data = state.get("bot") or {}
         account = state.get("account") or {}
         balance = account.get("balance", 0) or 0
@@ -1671,46 +1786,47 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                    FROM trade_history WHERE identifier = :id ORDER BY closed_at ASC LIMIT 10000""",
                 {"id": hist_ident},
             )
-            by_key = {}
+            db_items = []
             for r in rows or []:
                 d = dict(r)
-                d.setdefault("type", d.get("direction"))
-                by_key[str(d.get("ticket")) + "|" + str(d.get("closed_at") or "")] = d
-            for t in closed:
-                key = str(t.get("ticket")) + "|" + str(t.get("closed_at") or t.get("exit_time") or "")
-                by_key[key] = t
-            closed = list(by_key.values())
+                d["estimated"] = False
+                if not d.get("type"):
+                    d["type"] = d.get("direction")
+                db_items.append(d)
+            closed = _dedup_closed_by_ticket([*db_items, *closed])
         except Exception:
-            pass
-        closed = _dedup_closed_by_ticket(closed)
+            closed = _dedup_closed_by_ticket(closed)
         if not closed:
-            return {"trades": 0, "period": period}
-        sorted_all = sorted(closed, key=lambda t: str(t.get("closed_at") or t.get("exit_time") or ""))
+            return _ok({"trades": 0, "period": period})
+        sorted_all = sorted(closed, key=lambda t: _parse_dt(t.get("closed_at") or t.get("exit_time")) or datetime.min)
         if not balance:
             balance = float(sorted_all[-1].get("balance", 0) or 0)
         now = datetime.utcnow()
         period = (period or "all").strip().lower()
         deltas = {"24h": timedelta(hours=24), "7d": timedelta(days=7), "30d": timedelta(days=30), "90d": timedelta(days=90)}
         from_dt = None
-        if period in deltas:
+        if period == "today":
+            from_dt = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        elif period in deltas:
             from_dt = now - deltas[period]
         elif period == "ytd":
             from_dt = datetime(now.year, 1, 1)
         elif period != "all":
             period = "all"
         if from_dt is not None:
-            sorted_closed = [
-                t for t in sorted_all
-                if (_parse_dt(t.get("closed_at") or t.get("exit_time") or "") or now) >= from_dt
-            ]
+            sorted_closed = []
+            for t in sorted_all:
+                tdt = _parse_dt(t.get("closed_at") or t.get("exit_time") or "")
+                if tdt is not None and tdt >= from_dt:
+                    sorted_closed.append(t)
         else:
             sorted_closed = sorted_all
         if not sorted_closed:
-            return {
+            return _ok({
                 "trades": 0, "period": period,
                 "net_pnl": 0, "win_rate": 0, "profit_factor": 0,
                 "monthly": [], "daily": [],
-            }
+            })
         wins = sum(1 for t in sorted_closed if (t.get("profit") or 0) > 0)
         losses = sum(1 for t in sorted_closed if (t.get("profit") or 0) <= 0)
         total = wins + losses
@@ -1730,14 +1846,14 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
             if fd:
                 dep_from = fd
         try:
-            net_dep = await _net_deposits_for(hist_ident, dep_from, now)
+            net_dep = await _net_deposits_for(ident, dep_from, now)
         except Exception:
             net_dep = 0.0
         if from_dt is not None:
             lifetime_profit = sum(float(t.get("profit") or 0) for t in sorted_all)
             dep_from_all = _parse_dt(sorted_all[0].get("closed_at") or "") or (now - timedelta(days=365))
             try:
-                net_dep_all = await _net_deposits_for(hist_ident, dep_from_all, now)
+                net_dep_all = await _net_deposits_for(ident, dep_from_all, now)
             except Exception:
                 net_dep_all = net_dep
             starting = balance - lifetime_profit - net_dep_all
@@ -1785,27 +1901,45 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
         result["deposits"] = round(net_dep, 2) if net_dep > 0 else 0.0
         result["withdrawals"] = round(-net_dep, 2) if net_dep < 0 else 0.0
         result["trading_pnl"] = round(net_pnl if from_dt is not None else (balance - starting) - net_dep, 2)
-        return result
+        return _ok(result)
 
     # ── Device Bot Equity Curve ─────────────────────────────────
     @app.get("/api/device/bot/equity_curve")
     async def device_equity_curve(request: Request, period: str = "all", device_id: str = Header(None, alias="X-Device-Id")):
+        cached = await _poll_check(request, device_id)
+        if cached is not None:
+            return cached
+        rk = _poll_rate_key(request, device_id)
+
+        def _ok(res):
+            _poll_store(rk, res)
+            return res
+
         if not _db_ok():
             return _no_db()
         did = device_id or "unknown"
-        if bot_pool is None:
-            return {"points": []}
         dev = await get_device(did)
         if not dev or not dev.get("accounts"):
-            return {"points": []}
+            return _ok({"points": []})
         acct = _pick_account(dev)
         hist_ident = _acct_key(acct)
-        state = bot_pool.get_state(hist_ident) or {}
+        ident = str(acct.get("identifier") or "") or hist_ident
+        state = {}
+        if bot_pool is not None:
+            state = (await asyncio.to_thread(bot_pool.get_state, hist_ident)) or {}
         bot_data = (state.get("bot") or {}) if isinstance(state, dict) else {}
         account = (state.get("account") or {}) if isinstance(state, dict) else {}
         starting = bot_data.get("starting_balance", 0) or 0
         balance = account.get("balance", 0) or 0
         now = datetime.utcnow()
+
+        def _zts(v):
+            s = str(v or "").strip()
+            if not s:
+                return now.isoformat() + "Z"
+            if s.endswith(("Z", "z")):
+                return s
+            return s + "Z"
 
         snap_rows = []
         try:
@@ -1832,12 +1966,12 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                         first_before = (ts, val); continue
                     bucket[ts.strftime("%Y-%m")] = (ts, val)
                 if first_before:
-                    pts.append({"time": year_start.isoformat(), "balance": round(float(first_before[1] or 0), 2)})
+                    pts.append({"time": _zts(year_start), "balance": round(float(first_before[1] or 0), 2)})
                 elif bucket:
-                    pts.append({"time": year_start.isoformat(), "balance": round(float(next(iter(bucket.values()))[1] or 0), 2)})
+                    pts.append({"time": _zts(year_start), "balance": round(float(next(iter(bucket.values()))[1] or 0), 2)})
                 for k in sorted(bucket.keys()):
                     ts, val = bucket[k]
-                    pts.append({"time": datetime(ts.year, ts.month, 1).isoformat(), "balance": round(float(val or 0), 2)})
+                    pts.append({"time": _zts(datetime(ts.year, ts.month, 1)), "balance": round(float(val or 0), 2)})
             elif period == "monthly":
                 month_start = datetime(now.year, now.month, 1)
                 bucket = {}
@@ -1852,10 +1986,10 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                         first_before = (ts, val); continue
                     bucket[ts.strftime("%Y-%m-%d")] = (ts, val)
                 if first_before:
-                    pts.append({"time": month_start.isoformat(), "balance": round(float(first_before[1] or 0), 2)})
+                    pts.append({"time": _zts(month_start), "balance": round(float(first_before[1] or 0), 2)})
                 for k in sorted(bucket.keys()):
                     ts, val = bucket[k]
-                    pts.append({"time": datetime(ts.year, ts.month, ts.day).isoformat(), "balance": round(float(val or 0), 2)})
+                    pts.append({"time": _zts(datetime(ts.year, ts.month, ts.day)), "balance": round(float(val or 0), 2)})
             else:
                 bucket = {}
                 for r in rows:
@@ -1867,14 +2001,15 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     bucket[ts.strftime("%Y-%m-%d")] = (ts, val)
                 for k in sorted(bucket.keys()):
                     ts, val = bucket[k]
-                    pts.append({"time": ts.isoformat(), "balance": round(float(val or 0), 2)})
+                    pts.append({"time": _zts(ts), "balance": round(float(val or 0), 2)})
             return pts
 
         points = _bucket_points(snap_rows) if snap_rows else []
         if points:
             live_val = account.get("equity") or balance
             if live_val:
-                points.append({"time": now.isoformat(), "balance": round(float(live_val), 2)})
+                points.append({"time": _zts(now), "balance": round(float(live_val), 2)})
+            points.sort(key=lambda p: _parse_dt(p.get("time")) or datetime.min)
             dedup = []
             seen = set()
             for pt in points:
@@ -1884,33 +2019,29 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     continue
                 seen.add(k); dedup.append(pt)
             result = {"points": dedup[-2000:]}
-            _poll_store(_poll_rate_key(request, device_id), result)
-            return result
+            return _ok(result)
 
-        # Fallback: reconstruct from persisted trade history (restart-safe).
         closed = bot_data.get("closed_trades", []) or []
         try:
             rows = await db_mod.fetch_all(
                 "SELECT ticket,profit,closed_at,balance FROM trade_history WHERE identifier = :id ORDER BY closed_at ASC LIMIT 5000",
                 {"id": hist_ident},
             ) or []
-            by_key = {str(t.get('ticket')) + '|' + str(t.get('closed_at')): t for t in closed}
+            db_items = []
             for r in rows:
                 d = dict(r)
-                key = str(d.get('ticket')) + '|' + str(d.get('closed_at'))
-                by_key.setdefault(key, d)
-            closed = list(by_key.values())
+                d["estimated"] = False
+                db_items.append(d)
+            closed = _dedup_closed_by_ticket([*db_items, *closed])
         except Exception:
-            pass
+            closed = _dedup_closed_by_ticket(closed)
 
-        closed = _dedup_closed_by_ticket(closed)
-        sorted_closed = sorted(closed, key=lambda t: t.get("closed_at") or "")
+        sorted_closed = sorted(closed, key=lambda t: _parse_dt(t.get("closed_at") or t.get("exit_time")) or datetime.min)
         if (not sorted_closed or starting <= 0) and balance > 0:
-            result = {"points": [{"time": now.isoformat(), "balance": round(float(balance), 2)}]}
-            _poll_store(_poll_rate_key(request, device_id), result)
-            return result
+            result = {"points": [{"time": _zts(now), "balance": round(float(balance), 2)}]}
+            return _ok(result)
         if not sorted_closed or starting <= 0:
-            return {"points": []}
+            return _ok({"points": []})
 
         dep_from_eq = now - timedelta(days=30)
         fd = _parse_dt(sorted_closed[0].get("closed_at", ""))
@@ -1938,11 +2069,11 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                     continue
                 running += float(t.get("profit", 0) or 0)
                 monthly[ca[:7]] = round(running, 2)
-            points.append({"time": year_start.isoformat(), "balance": round(balance_at_start, 2)})
+            points.append({"time": _zts(year_start), "balance": round(balance_at_start, 2)})
             for m in sorted(monthly.keys()):
                 dt = datetime.fromisoformat(m + "-01")
                 if dt >= year_start:
-                    points.append({"time": dt.isoformat(), "balance": monthly[m]})
+                    points.append({"time": _zts(dt), "balance": monthly[m]})
         elif period == "monthly":
             month_start = datetime(now.year, now.month, 1)
             month_start_str = month_start.strftime("%Y-%m-%d")
@@ -1962,20 +2093,21 @@ def create_app(bot: Bot, bot_pool: Optional[BotPool] = None, db_check=None) -> F
                 if day_key >= month_start_str:
                     daily[day_key] = round(running, 2)
             if daily and min(daily.keys()) > month_start_str:
-                points.append({"time": month_start.isoformat(), "balance": round(balance_at_start, 2)})
+                points.append({"time": _zts(month_start), "balance": round(balance_at_start, 2)})
             for d in sorted(daily.keys()):
-                points.append({"time": d + "T00:00:00", "balance": daily[d]})
+                points.append({"time": d + "T00:00:00Z", "balance": daily[d]})
         else:
-            points.append({"time": sorted_closed[0].get("closed_at", ""), "balance": round(starting, 2)})
+            points.append({"time": _zts(sorted_closed[0].get("closed_at", "")), "balance": round(starting, 2)})
             running = starting
             for t in sorted_closed:
                 running += float(t.get("profit", 0) or 0)
-                points.append({"time": t.get("closed_at", ""), "balance": round(running, 2)})
+                points.append({"time": _zts(t.get("closed_at", "")), "balance": round(running, 2)})
         if live_equity > 0:
-            points.append({"time": now.isoformat(), "balance": round(live_equity, 2)})
+            points.append({"time": _zts(now), "balance": round(live_equity, 2)})
 
+        points.sort(key=lambda p: _parse_dt(p.get("time")) or datetime.min)
         result = {"points": points[-2000:]}
-        return result
+        return _ok(result)
 
     @app.post("/api/device/trades/close_all")
     async def device_close_all(device_id: str = Header(None, alias="X-Device-Id")):

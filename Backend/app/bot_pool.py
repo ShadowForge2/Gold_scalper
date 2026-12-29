@@ -44,6 +44,10 @@ class BotPool:
         self._last_sub_warning: Dict[str, str] = {}
         self._state_cache: Dict[str, Dict] = {}
         self._state_cache_ts: Dict[str, float] = {}
+        self._state_cache_mtime: Dict[str, float] = {}
+        self._live_summary_cache: Dict[str, tuple] = {}
+        self._last_equity_snap_ts: Dict[str, float] = {}
+        self._last_disk_write_ts: Dict[str, float] = {}
         os.makedirs(STATE_DIR, exist_ok=True)
 
     def _note_mode_stop(self, ident: str, to_demo: bool):
@@ -163,7 +167,15 @@ class BotPool:
     def is_running(self, identifier: str) -> bool:
         ident = _fmt_id(identifier)
         with self._lock:
-            return ident in self._bots
+            bot = self._bots.get(ident)
+            if bot is None:
+                return False
+            if getattr(bot, "state", None) == "STOPPED":
+                return False
+            thread = self._threads.get(ident)
+            if thread is not None and not thread.is_alive():
+                return False
+            return True
 
     def open_count(self, identifier: str) -> int:
         ident = _fmt_id(identifier)
@@ -173,57 +185,142 @@ class BotPool:
                 return 0
             return getattr(bot.position_manager, "open_count", 0)
 
+    def _schedule_db_coro(self, coro) -> None:
+        async def _wrapped():
+            try:
+                await coro
+            except Exception as exc:
+                logging.warning("BotPool DB background op failed: %s", exc)
+
+        main_loop = None
+        try:
+            from app import subscription as sub
+            main_loop = getattr(sub, "_main_loop", None)
+        except Exception:
+            main_loop = None
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if main_loop is not None and getattr(main_loop, "is_running", lambda: False)():
+            if running is not main_loop:
+                asyncio.run_coroutine_threadsafe(_wrapped(), main_loop)
+                return
+        if running is not None:
+            running.create_task(_wrapped())
+
+    def _record_equity_snapshot(self, ident: str, acct: Dict) -> None:
+        try:
+            now = time.time()
+            if now - self._last_equity_snap_ts.get(ident, 0.0) < 60.0:
+                return
+            bal = float(acct.get("balance") or 0)
+            eq = float(acct.get("equity") or bal or 0)
+            if bal <= 0:
+                return
+            self._last_equity_snap_ts[ident] = now
+            payload = {
+                "identifier": ident,
+                "ts": datetime.utcnow().isoformat(),
+                "balance": bal,
+                "equity": eq,
+                "pnl": round(eq - bal, 4),
+            }
+
+            async def _save_snap(p=payload):
+                from app import database as dbm
+                await dbm.execute(
+                    """INSERT INTO equity_snapshots (identifier,ts,balance,equity,pnl)
+                       VALUES (:identifier,:ts,:balance,:equity,:pnl)
+                       ON CONFLICT (identifier, ts) DO NOTHING""",
+                    p,
+                )
+
+            self._schedule_db_coro(_save_snap())
+        except Exception:
+            pass
+
+    @staticmethod
+    def _deep_merge(base: Dict, patch: Dict) -> Dict:
+        out = dict(base or {})
+        for k, v in (patch or {}).items():
+            if isinstance(v, dict) and isinstance(out.get(k), dict):
+                out[k] = BotPool._deep_merge(out[k], v)
+            elif v is not None:
+                out[k] = v
+            elif k not in out:
+                out[k] = v
+        return out
+
     def get_state(self, identifier: str) -> Optional[Dict]:
         ident = _fmt_id(identifier)
         now = time.time()
         with self._lock:
-            cached = self._state_cache.get(ident)
-            ts = self._state_cache_ts.get(ident, 0)
-            if cached is not None and now - ts < 2.0:
-                return cached
+            bot = self._bots.get(ident)
+        if bot is not None:
+            summary = bot.get_state_summary()
+            acct = dict(summary.get("account") or {})
+            if "quotes" not in acct or not acct.get("quotes"):
+                with self._lock:
+                    cached_live = self._live_summary_cache.get(ident)
+                if cached_live and now - cached_live[0] < 3.0:
+                    prev_q = (cached_live[1].get("account") or {}).get("quotes")
+                    if prev_q:
+                        acct["quotes"] = prev_q
+            running = self.is_running(ident)
+            bot_state_name = summary.get("state") or getattr(bot, "state", None)
+            data = {
+                "state": bot_state_name,
+                "running": running,
+                "is_demo": bool(summary.get("is_demo", getattr(bot, "is_demo", True))),
+                "account": acct,
+                "bot": summary,
+                "logs": list(bot.logger.logs[-50:]),
+                "timestamp": datetime.utcnow().isoformat() + "Z",
+            }
+            with self._lock:
+                self._live_summary_cache[ident] = (now, data)
+                self._state_cache[ident] = data
+                self._state_cache_ts[ident] = now
+            last_disk = self._last_disk_write_ts.get(ident, 0.0)
+            if now - last_disk >= 2.0:
+                self._last_disk_write_ts[ident] = now
+                self._persist_payload(ident, data)
+            self._record_equity_snapshot(ident, acct)
+            return data
+
         state_file = os.path.join(STATE_DIR, f"{ident}.json")
+        with self._lock:
+            cached = self._state_cache.get(ident)
+            cached_ts = self._state_cache_ts.get(ident, 0.0)
+            cached_mtime = self._state_cache_mtime.get(ident, 0.0)
         if not os.path.exists(state_file):
+            if cached is not None:
+                out = dict(cached)
+                out["running"] = False
+                if not out.get("state"):
+                    out["state"] = "STOPPED"
+                return out
             return None
         try:
+            mtime = os.path.getmtime(state_file)
+            if cached is not None and mtime == cached_mtime and now - cached_ts < 1.0:
+                return cached
             with open(state_file) as f:
-                data = json.load(f)
+                data = json.load(f) or {}
+            running = self.is_running(ident)
+            data["running"] = running
+            if not data.get("state"):
+                data["state"] = (data.get("bot") or {}).get("state") or "STOPPED"
             with self._lock:
                 self._state_cache[ident] = data
                 self._state_cache_ts[ident] = now
-            # Best-effort equity snapshot for long-term analytics.
-            try:
-                last = getattr(self, '_last_equity_snap_ts', {}).get(ident, 0)
-                if now - float(last) >= 60:
-                    acct = (data.get('account') or {}) if isinstance(data, dict) else {}
-                    bal = float(acct.get('balance') or 0)
-                    eq = float(acct.get('equity') or bal or 0)
-                    pnl = float(acct.get('pnl') or (eq - bal) or 0)
-                    if bal > 0:
-                        if not hasattr(self, '_last_equity_snap_ts'):
-                            self._last_equity_snap_ts = {}
-                        self._last_equity_snap_ts[ident] = now
-                        import asyncio
-                        from app import database as dbm
-                        payload = {"identifier": ident, "ts": datetime.utcnow().isoformat(), "balance": bal, "equity": eq, "pnl": pnl}
-                        async def _save_snap(p=payload):
-                            try:
-                                await dbm.execute(
-                                    """INSERT INTO equity_snapshots (identifier,ts,balance,equity,pnl)
-                                       VALUES (:identifier,:ts,:balance,:equity,:pnl)
-                                       ON CONFLICT (identifier, ts) DO NOTHING""",
-                                    p,
-                                )
-                            except Exception:
-                                pass
-                        try:
-                            loop = asyncio.get_running_loop()
-                            loop.create_task(_save_snap())
-                        except RuntimeError:
-                            pass
-            except Exception:
-                pass
+                self._state_cache_mtime[ident] = mtime
+            acct = data.get("account") or {}
+            if isinstance(acct, dict):
+                self._record_equity_snapshot(ident, acct)
             return data
-        except (json.JSONDecodeError, IOError):
+        except (json.JSONDecodeError, IOError, OSError):
             return None
 
     def add_log_once(self, identifier: str, message: str, level: str = "INFO") -> bool:
@@ -247,7 +344,7 @@ class BotPool:
                 if ident not in self._device_logs:
                     self._device_logs[ident] = []
                 self._device_logs[ident].append({
-                    "time": datetime.now().isoformat(timespec="seconds"),
+                    "time": datetime.utcnow().isoformat(timespec="seconds") + "Z",
                     "message": message,
                     "level": level,
                 })
@@ -256,7 +353,7 @@ class BotPool:
 
     def get_logs(self, identifier: str, count: int = 50) -> List[Dict]:
         ident = _fmt_id(identifier)
-        cutoff = (datetime.now() - timedelta(hours=24)).isoformat(timespec="seconds")
+        cutoff = (datetime.utcnow() - timedelta(hours=24)).isoformat(timespec="seconds") + "Z"
         with self._lock:
             bot_logs = []
             bot = self._bots.get(ident)
@@ -264,7 +361,7 @@ class BotPool:
                 bot_logs = bot.logger.logs
             dev_logs = self._device_logs.get(ident, [])
             merged = sorted(dev_logs + bot_logs, key=lambda e: e.get("time", ""))
-            recent = [e for e in merged if str(e.get("time", "")) >= cutoff]
+            recent = [e for e in merged if str(e.get("time", ""))[:19] >= cutoff[:19]]
             return recent[-count:]
 
     def clear_session(self, identifier: str):
@@ -277,10 +374,13 @@ class BotPool:
                 except Exception:
                     pass
                 try:
-                    bot.position_manager.closed_history[:] = []
-                    bot.position_manager._closed_tickets.clear()
-                    bot.position_manager.daily_pnl = 0.0
-                    bot.position_manager.event_pnl = 0.0
+                    if hasattr(bot.position_manager, "clear_history"):
+                        bot.position_manager.clear_history()
+                    else:
+                        bot.position_manager.closed_history[:] = []
+                        bot.position_manager._closed_tickets.clear()
+                        bot.position_manager.daily_pnl = 0.0
+                        bot.position_manager.event_pnl = 0.0
                 except Exception:
                     pass
             self._device_logs.pop(key, None)
@@ -304,7 +404,7 @@ class BotPool:
             state = self.get_state(ident)
             result.append({
                 "identifier": ident,
-                "running": True,
+                "running": self.is_running(ident),
                 "state": (state or {}).get("state", "UNKNOWN"),
             })
         return result
@@ -313,8 +413,12 @@ class BotPool:
         ident = _fmt_id(identifier)
         with self._lock:
             bot = self._bots.get(ident)
-            if bot is None:
-                return 0
+            loop = self._loops.get(ident)
+        if bot is None:
+            return 0
+        if loop is not None and loop.is_running() and loop is not asyncio.get_running_loop():
+            fut = asyncio.run_coroutine_threadsafe(bot.emergency_close(), loop)
+            return await asyncio.wait_for(asyncio.wrap_future(fut), timeout=35.0)
         return await bot.emergency_close()
 
     def update_settings(self, identifier: str, settings: Dict) -> Dict:
@@ -355,6 +459,10 @@ class BotPool:
             self._bots.pop(ident, None)
             self._loops.pop(ident, None)
             self._threads.pop(ident, None)
+            self._live_summary_cache.pop(ident, None)
+            self._state_cache.pop(ident, None)
+            self._state_cache_ts.pop(ident, None)
+            self._state_cache_mtime.pop(ident, None)
 
     def stop_all(self, close_positions: bool = True):
         with self._lock:
@@ -443,58 +551,57 @@ class BotPool:
         await bot.run()
         self._remove_bot(ident, bot)
 
-    def _write_state(self, ident: str, extra: Optional[Dict] = None):
-        payload = extra.copy() if extra else {}
-        with self._lock:
-            bot = self._bots.get(ident)
-            if bot is not None:
-                account = bot.client.get_account_info() if bot.client else {"error": "No connection"}
-                symbol_info = bot.client.get_symbol_info(bot.symbol) if bot.client else {}
-                if symbol_info:
-                    account["bid"] = symbol_info.get("bid", 0)
-                    account["ask"] = symbol_info.get("ask", 0)
-                # Per-pair live quotes for the dashboard (armed strategy symbols).
-                if bot.client:
-                    try:
-                        engines = getattr(bot, "_symbol_pull_engine", {}) or {}
-                        active = [s for s, e in engines.items() if e is not None]
-                        if not active:
-                            active = list(getattr(bot, "symbols", None) or [bot.symbol])
-                        quotes = []
-                        for sym in active:
-                            qi = bot.client.get_symbol_info(sym)
-                            if not qi:
-                                continue
-                            quotes.append({
-                                "symbol": sym,
-                                "bid": qi.get("bid", 0),
-                                "ask": qi.get("ask", 0),
-                                "digits": qi.get("digits", 2),
-                                "spread": qi.get("spread", 0),
-                            })
-                        account["quotes"] = quotes
-                    except Exception:
-                        account["quotes"] = []
-                state = bot.get_state_summary() if hasattr(bot, 'get_state_summary') else {}
-                logs = bot.logger.logs[-50:]
-                payload = {
-                    "account": account,
-                    "bot": state,
-                    "logs": logs,
-                    "timestamp": datetime.utcnow().isoformat(),
-                    **payload,
-                }
-        if not payload:
-            return
-        payload.setdefault("timestamp", datetime.utcnow().isoformat())
+    def _persist_payload(self, ident: str, payload: Dict) -> None:
         state_file = os.path.join(STATE_DIR, f"{ident}.json")
         try:
+            existing = {}
+            if os.path.exists(state_file):
+                try:
+                    with open(state_file) as f:
+                        existing = json.load(f) or {}
+                except Exception:
+                    existing = {}
+            merged = self._deep_merge(existing, payload)
             tmp = state_file + ".tmp"
             with open(tmp, "w") as f:
-                json.dump(payload, f, indent=2, default=str)
+                json.dump(merged, f, indent=2, default=str)
             os.replace(tmp, state_file)
+            mtime = os.path.getmtime(state_file)
+            with self._lock:
+                self._state_cache_mtime[ident] = mtime
         except IOError:
             pass
+
+    def _write_state(self, ident: str, extra: Optional[Dict] = None):
+        ident = _fmt_id(ident)
+        payload: Dict = {}
         with self._lock:
-            self._state_cache[ident] = payload
+            bot = self._bots.get(ident)
+        if bot is not None:
+            account = dict(bot.get_state_summary().get("account") or {})
+            state = bot.get_state_summary(account=account)
+            logs = bot.logger.logs[-50:]
+            running = self.is_running(ident)
+            payload = {
+                "state": bot.state,
+                "running": running,
+                "is_demo": bot.is_demo,
+                "account": account,
+                "bot": state,
+                "logs": logs,
+                "timestamp": datetime.utcnow().isoformat() + "Z",
+            }
+            if extra:
+                payload = self._deep_merge(payload, extra)
+        else:
+            payload = self._deep_merge({}, extra or {})
+            payload.setdefault("state", (payload.get("bot") or {}).get("state") or "STOPPED")
+            payload["running"] = False
+            payload.setdefault("timestamp", datetime.utcnow().isoformat() + "Z")
+        if not payload:
+            return
+        self._persist_payload(ident, payload)
+        with self._lock:
+            cached = self._state_cache.get(ident) or {}
+            self._state_cache[ident] = self._deep_merge(cached, payload)
             self._state_cache_ts[ident] = time.time()

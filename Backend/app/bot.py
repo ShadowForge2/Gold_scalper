@@ -221,6 +221,8 @@ class Bot:
         self._last_state_write = 0.0
         self._last_low_balance_log = 0.0
         self._history_ident: Optional[str] = None
+        self.position_manager = PositionManager(None)
+        self.trade_executor = TradeExecutor(None, self.logger)
         self._reconnect_attempts = 0
         self._last_reconnect_time = 0.0
         self._reconnect_backoff_max = 60.0
@@ -306,6 +308,27 @@ class Bot:
         except Exception as e:
             self.logger.warning(f"Notification failed ({ntype}): {e}")
 
+    def _attach_client(self, client, demo: Optional[bool] = None, identifier: Optional[str] = None) -> None:
+        self.client = client
+        if self.scanner is not None:
+            self.scanner.client = client
+        if getattr(self, "position_manager", None) is None:
+            self.position_manager = PositionManager(client)
+        else:
+            self.position_manager.bind_client(client)
+        if not self._history_ident:
+            raw_id = identifier or self._account_id or getattr(client, "identifier", None) or cfg.CAPITAL_IDENTIFIER
+            base = str(raw_id or "").strip().lower()
+            if base.endswith("__live"):
+                base = base[:-6]
+            if base and base != "unknown":
+                is_d = self.is_demo if demo is None else bool(demo)
+                self._history_ident = base if is_d else f"{base}__live"
+        if self._history_ident:
+            self.position_manager.owner_identifier = self._history_ident
+        self.position_manager._sync_ownership_to_client()
+        self.trade_executor = TradeExecutor(client, self.logger)
+
     async def initialize(self) -> bool:
         n_cfg = len(self.symbols)
         scanner_on = bool(getattr(cfg, "SCANNER_ENABLED", False))
@@ -323,18 +346,14 @@ class Bot:
         )
 
         self.logger.info("Broker: Capital.com (REST API)")
-        self.client = CapitalClient()
-        if self.scanner is not None:
-            self.scanner.client = self.client
+        new_client = CapitalClient()
+        self._attach_client(new_client, demo=cfg.CAPITAL_DEMO, identifier=cfg.CAPITAL_IDENTIFIER)
         success = self.client.initialize(
             api_key=cfg.CAPITAL_API_KEY,
             identifier=cfg.CAPITAL_IDENTIFIER,
             password=cfg.CAPITAL_PASSWORD,
             demo=cfg.CAPITAL_DEMO,
         )
-
-        self.trade_executor = TradeExecutor(self.client, self.logger)
-        self.position_manager = PositionManager(self.client)
 
         if success:
             self._reconnect_attempts = 0
@@ -368,9 +387,8 @@ class Bot:
     async def initialize_with_credentials(self, api_key: str, identifier: str, password: str, demo: bool = True) -> bool:
         self._creds = {"api_key": api_key, "identifier": identifier, "password": password, "demo": demo}
         self.is_demo = demo
-        self.client = CapitalClient()
-        if self.scanner is not None:
-            self.scanner.client = self.client
+        new_client = CapitalClient()
+        self._attach_client(new_client, demo=demo, identifier=identifier)
         self.logger.info(f"Connecting to Capital.com — account type: {'DEMO' if demo else 'LIVE'}")
         self.logger.warning(
             f"*** ACCOUNT TYPE: {'DEMO' if demo else 'LIVE'} *** "
@@ -383,8 +401,6 @@ class Bot:
             password=password,
             demo=demo,
         )
-        self.trade_executor = TradeExecutor(self.client, self.logger)
-        self.position_manager = PositionManager(self.client)
 
         if success:
             self._reconnect_attempts = 0
@@ -668,6 +684,8 @@ class Bot:
         pnl_data = self.position_manager.refresh(symbols=refresh_syms)
 
         if self.state == self.STATES["STOPPED"]:
+            self._running = False
+            self._write_state(force=True)
             return
 
         now_t = time.time()
@@ -677,15 +695,16 @@ class Bot:
             if not can_trade and not self._winding_down:
                 self._winding_down = True
                 self.logger.warning("Subscription expired. Completing open trades, then stopping.")
-            if self._winding_down and pnl_data["open_count"] == 0:
+            if self._winding_down and pnl_data["open_count"] == 0 and not pnl_data.get("stale"):
                 reason = "shutdown" if self._shutdown_deadline is not None else "expired subscription"
                 self.logger.warning(f"All trades closed. Stopping bot due to {reason}.")
                 self.state = self.STATES["STOPPED"]
                 self._running = False
+                self._write_state(force=True)
                 return
 
         if getattr(self, '_shutdown_deadline', None) and now_t > self._shutdown_deadline:
-            if pnl_data["open_count"] > 0:
+            if pnl_data["open_count"] > 0 and not pnl_data.get("stale"):
                 self.logger.warning(
                     f"Shutdown deadline passed, force-closing {pnl_data['open_count']} position(s)"
                 )
@@ -916,7 +935,10 @@ class Bot:
                                 f"[{sym}] Recovered position but pull engine missing — closing"
                             )
                             try:
-                                await self.trade_executor.close_all_bot_positions(symbol=sym)
+                                closed_rec = self.trade_executor.close_all_bot_positions(symbol=sym)
+                                for pos_data in closed_rec:
+                                    self.position_manager.note_closed(
+                                        pos_data, exit_reason="engine_missing", score=0)
                             except Exception:
                                 pass
                     self.logger.info(
@@ -1002,6 +1024,8 @@ class Bot:
 
         if state == self.STATES["IN_TRADE"]:
             await self._handle_in_trade(sym, pnl_data)
+        elif pnl_data.get("stale"):
+            return
         elif state == self.STATES["WAITING_FOR_FUNDS"]:
             await self._handle_waiting_for_funds(sym)
         else:
@@ -1820,11 +1844,17 @@ class Bot:
         if tracked <= 0:
             return False
         try:
-            live = self.client.get_positions(symbol=sym)
+            live = self.client.get_positions(symbol=sym, magic=None, force_refresh=True)
         except Exception as e:
             self.logger.warning(f"[{sym}] disaster check: broker snapshot failed: {e}")
             return False
-        if live is None or len(live) > 0:
+        if live is None:
+            return False
+        tracked_tid = str((last_pos or {}).get("ticket") or "")
+        if tracked_tid:
+            if any(str(p.get("ticket")) == tracked_tid for p in live):
+                return False
+        elif len(live) > 0:
             return False
         info = self.client.get_symbol_info(sym)
         if info is None:
@@ -1932,7 +1962,7 @@ class Bot:
         sl = float(pos.get("sl", 0) or 0)
         entry = float(pos.get("price_open", 0) or 0)
         is_long = str(pos.get("type", "BUY")).upper() == "BUY"
-        if sl and entry and ((sl - entry) * (1 if is_long else -1)) > 0:
+        if sl and entry and ((sl - entry) * (1 if is_long else -1)) < 0:
             return sl
         return current
 
@@ -1953,8 +1983,20 @@ class Bot:
         ticket = pos.get("ticket")
         if ticket:
             try:
-                if self.trade_executor.close_position(ticket):
-                    return [pos]
+                if hasattr(self.trade_executor, "close_position_detailed"):
+                    d = self.trade_executor.close_position_detailed(ticket)
+                else:
+                    d = {"ticket": ticket, "exit_confirmed": True} if self.trade_executor.close_position(ticket) else None
+                if d is not None:
+                    merged = dict(pos)
+                    merged.update({k: v for k, v in d.items() if v is not None})
+                    if d.get("profit") is not None:
+                        merged["realized_profit"] = d["profit"]
+                        merged["profit"] = d["profit"]
+                    if not merged.get("price_exit"):
+                        merged["price_exit"] = merged.get("price_close") or pos.get("price_current")
+                    merged["price_close"] = merged.get("price_close") or merged["price_exit"]
+                    return [merged]
             except Exception as e:
                 self.logger.warning(f"[{sym}] direct pull close failed ({ticket}): {e}")
         return self.trade_executor.close_all_bot_positions(symbol=sym)
@@ -2152,7 +2194,7 @@ class Bot:
         created = pos.get("time")
         ts = None
         if isinstance(created, datetime):
-            ts = created.timestamp()
+            ts = (created if created.tzinfo else created.replace(tzinfo=timezone.utc)).timestamp()
         elif isinstance(created, (int, float)) and created:
             ts = float(created)
         if not ts:
@@ -2160,6 +2202,8 @@ class Bot:
         return int(max(0.0, (time.time() - ts) / 300.0))
 
     async def _handle_in_trade(self, sym: str, pnl_data: Dict):
+        if pnl_data.get("stale"):
+            return
         sym_positions = [p for p in pnl_data.get("positions", []) if p.get("_symbol_code") == sym]
 
         if not sym_positions:
@@ -2508,7 +2552,7 @@ class Bot:
         # while one exists. This fails closed: if we can't reach the broker we
         # skip the entry rather than risk a duplicate.
         try:
-            broker_positions = self.client.get_positions(magic=self.magic, symbol=sym)
+            broker_positions = self.client.get_positions(magic=None, symbol=sym, force_refresh=True)
             if broker_positions is None:
                 # get_positions() returns None when the broker state could NOT
                 # be verified (session/API failure) and [] only when a verified
@@ -2669,6 +2713,9 @@ class Bot:
             )
             if ticket is not None:
                 any_opened = True
+                self.position_manager.register_owned_ticket(ticket)
+                if hasattr(self.client, "register_owned_tickets"):
+                    self.client.register_owned_tickets([ticket])
                 await asyncio.sleep(0.3)
             else:
                 err_detail = ""
@@ -2744,26 +2791,47 @@ class Bot:
                 if pull_eng is not None:
                     pull_eng.cancel_entry()
 
-    def _write_state(self):
+    def _write_state(self, force: bool = False):
         if not self._state_file:
             return
         now = time.time()
-        if now - self._last_state_write < 1.0:
+        if not force and now - self._last_state_write < 1.0:
             return
         self._last_state_write = now
-        account = self.client.get_account_info() or {"error": "No connection"}
-        symbol_info = self.client.get_symbol_info(self.symbol) if self.client else {}
-        if symbol_info:
-            account["bid"] = symbol_info.get("bid", 0)
-            account["ask"] = symbol_info.get("ask", 0)
-        state = self.get_state_summary()
+        client = self.client
+        account = (client.get_account_info() if client else None) or {}
+        symbol_info = (client.get_symbol_info(self.symbol) if client else None) or {}
+        state = self.get_state_summary(account=account, symbol_info=symbol_info)
+        running = bool(self._running and self.state != self.STATES["STOPPED"])
         payload = {
-            "account": account,
+            "state": self.state,
+            "running": running,
+            "is_demo": self.is_demo,
+            "account": state.get("account", account),
             "bot": state,
             "logs": self.logger.logs[-50:],
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": datetime.utcnow().isoformat() + "Z",
         }
         try:
+            existing = {}
+            if os.path.exists(self._state_file):
+                try:
+                    with open(self._state_file, "r") as f:
+                        existing = json.load(f) or {}
+                except Exception:
+                    existing = {}
+            merged_account = dict(existing.get("account") or {})
+            merged_account.update({k: v for k, v in payload["account"].items() if v is not None})
+            merged_bot = dict(existing.get("bot") or {})
+            for k, v in state.items():
+                if k == "positions" and isinstance(v, dict):
+                    pos_m = dict(merged_bot.get("positions") or {})
+                    pos_m.update(v)
+                    merged_bot["positions"] = pos_m
+                elif v is not None:
+                    merged_bot[k] = v
+            payload["account"] = merged_account
+            payload["bot"] = merged_bot
             tmp = self._state_file + ".tmp"
             with open(tmp, "w") as f:
                 json.dump(payload, f, indent=2, default=str)
@@ -2771,16 +2839,54 @@ class Bot:
         except IOError:
             pass
 
-    def get_state_summary(self) -> Dict:
-        account = self.client.get_account_info()
-        current_balance = account["balance"] if account else 0
+    def get_state_summary(self, account: Optional[Dict] = None, symbol_info: Optional[Dict] = None) -> Dict:
+        if account is None and self.client is not None:
+            account = self.client.get_account_info()
+        acct_out = dict(account or {})
+        if symbol_info is None and self.client is not None:
+            try:
+                symbol_info = self.client.get_symbol_info(self.symbol)
+            except Exception:
+                symbol_info = None
+        if symbol_info:
+            acct_out["bid"] = symbol_info.get("bid", acct_out.get("bid", 0))
+            acct_out["ask"] = symbol_info.get("ask", acct_out.get("ask", 0))
+
+        pm_summary = self.position_manager.summary()
+        open_pos = pm_summary.get("positions", [])
+        if open_pos:
+            acct_out["profit"] = round(sum(float(p.get("profit") or 0) for p in open_pos), 2)
+            if acct_out.get("balance") is not None:
+                acct_out["equity"] = round(float(acct_out.get("balance") or 0) + float(acct_out["profit"]), 2)
+        quotes = []
+        sym_list = list(dict.fromkeys(list(self.symbols) + [p.get("_symbol_code") for p in open_pos if p.get("_symbol_code")]))
+        if self.client is not None:
+            for s in sym_list[:12]:
+                try:
+                    si = symbol_info if (s == self.symbol and symbol_info) else self.client.get_symbol_info(s)
+                    if si:
+                        quotes.append({
+                            "symbol": s,
+                            "bid": si.get("bid", 0),
+                            "ask": si.get("ask", 0),
+                            "spread": si.get("spread", 0),
+                            "digits": si.get("digits", 2),
+                        })
+                except Exception:
+                    continue
+        if quotes:
+            acct_out["quotes"] = quotes
 
         signal = self._current_signal or {}
         news = self.news_state.get_state_info() if self.news_state else {"state": "DISABLED"}
+        running = bool(self._running and self.state != self.STATES["STOPPED"])
 
         return {
             "state": self.state,
+            "running": running,
+            "is_running": running,
             "is_demo": self.is_demo,
+            "account": acct_out,
             "symbol": self.symbol,
             "symbol_states": dict(self._symbol_states),
             "magic": self.magic,
@@ -2788,11 +2894,13 @@ class Bot:
             "news": news,
             "clid": dict(self._clid_readings),
             "clid_overseer": dict(self._clid_overseer_decisions),
-            "positions": self.position_manager.summary(),
+            "positions": pm_summary,
             "risk": {},
+            "today_net_pnl": pm_summary.get("today_net_pnl", 0.0),
+            "trades_version": self.position_manager.trades_version,
             "starting_balance": round(self._starting_balance, 2) if self._starting_balance else None,
             "last_logs": self.logger.logs[-50:],
-            "closed_trades": self.position_manager.closed_history[-100:],
+            "closed_trades": list(self.position_manager.closed_history)[-500:],
         }
 
     def start(self):
@@ -2830,6 +2938,7 @@ class Bot:
             {"count": total, "reason": "emergency"},
         )
         self.state = self.STATES["IDLE"]
+        self._write_state(force=True)
         return total
 
     def update_settings(self, settings: Dict):

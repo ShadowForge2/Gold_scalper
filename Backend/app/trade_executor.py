@@ -51,30 +51,60 @@ class TradeExecutor:
             self.logger.error(f"Order failed for {symbol} {direction}{suffix}")
             return None
 
-    def close_position(self, ticket: int) -> bool:
+    def close_position_detailed(self, ticket) -> Optional[Dict]:
         try:
-            success = self.client.close_position(ticket)
-            if not success:
-                self.logger.warning(f"Position {ticket} not found or close failed")
-                return False
-            self.logger.trade(f"Closed position {ticket}")
-            return True
+            if hasattr(self.client, "close_position_detailed"):
+                d = self.client.close_position_detailed(ticket)
+                if d is not None:
+                    tid = ticket.get("ticket") if isinstance(ticket, dict) else ticket
+                    self.logger.trade(f"Closed position {tid}")
+                return d
+            ok = self.client.close_position(ticket)
+            return {"ticket": str(ticket), "exit_confirmed": bool(ok), "broker_confirmed": False} if ok else None
         except Exception as e:
-            self.logger.error(f"Exception closing position {ticket}: {e}")
-            return False
+            tid = ticket.get("ticket") if isinstance(ticket, dict) else ticket
+            self.logger.error(f"Exception closing position {tid}: {e}")
+            return None
 
-    def close_all_bot_positions(self, symbol: Optional[str] = None) -> List[Dict]:
-        syms = [symbol] if symbol else list(getattr(cfg, 'SYMBOLS', [cfg.SYMBOL]))
-        magic = getattr(cfg, "MAGIC_NUMBER", 0)
+    def close_position(self, ticket: int) -> bool:
+        d = self.close_position_detailed(ticket)
+        if d is None:
+            self.logger.warning(f"Position {ticket} not found or close failed")
+            return False
+        return True
+
+    def close_all_bot_positions(self, symbol: Optional[str] = None, magic: Optional[int] = None) -> List[Dict]:
+        m = magic if magic is not None else getattr(cfg, "MAGIC_NUMBER", 0)
+        try:
+            positions = self.client.get_positions(symbol=symbol, magic=m, force_refresh=True)
+        except TypeError:
+            positions = self.client.get_positions(symbol=symbol, magic=m)
+        except Exception as e:
+            self.logger.warning(f"Failed to fetch positions for close_all_bot_positions: {e}")
+            return []
+        if positions is None:
+            self.logger.warning(f"Positions unavailable for close_all_bot_positions({symbol}) - skipping close")
+            return []
         closed = []
-        for sym in syms:
-            positions = self.client.get_positions(symbol=sym, magic=magic) or []
-            for pos in positions:
-                ticket = pos.get("ticket")
-                if ticket and self.close_position(ticket):
-                    closed.append(pos)
+        for pos in positions:
+            ticket = pos.get("ticket")
+            if not ticket:
+                continue
+            d = self.close_position_detailed(ticket)
+            if d is None:
+                continue
+            merged = dict(pos)
+            merged.update({k: v for k, v in d.items() if v is not None or k in ("profit",)})
+            if d.get("profit") is not None:
+                merged["realized_profit"] = d["profit"]
+                merged["profit"] = d["profit"]
+            merged.setdefault("price_close", merged.get("price_exit") or merged.get("price_current"))
+            if d.get("close_reason_hint") and d.get("close_reason_hint") not in ("USER",):
+                merged.setdefault("close_reason_hint", d.get("close_reason_hint"))
+            closed.append(merged)
         if closed:
-            self.logger.info(f"Closed {len(closed)} bot position(s) for {', '.join(syms)}")
+            scope = symbol or "all"
+            self.logger.info(f"Closed {len(closed)} bot position(s) for {scope}")
         return closed
 
     def close_all_positions(self, symbol: Optional[str] = None) -> int:

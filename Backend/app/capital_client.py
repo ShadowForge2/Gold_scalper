@@ -4,9 +4,11 @@ import json
 import pandas as pd
 import time
 import asyncio
+import threading
 from typing import Optional, List, Dict, Tuple
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from collections import deque
+from urllib.parse import urlsplit
 import logging
 import config as cfg
 
@@ -52,6 +54,21 @@ EPIC_MAP = {
     "DAX": "DE40",
 }
 
+EPIC_TO_SYMBOL = {
+    "GOLD": "XAUUSD",
+    "SILVER": "XAGUSD",
+    "US100": "US100",
+    "US500": "US500",
+    "US30": "US30",
+    "J225": "JP225",
+    "DE40": "DE40",
+    "EURUSD": "EURUSD",
+    "GBPUSD": "GBPUSD",
+    "NAS100": "US100",
+    "SPX500": "US500",
+    "DJIA": "US30",
+}
+
 
 class CapitalClient:
     def __init__(self):
@@ -78,12 +95,26 @@ class CapitalClient:
         self._last_order_error = ""
         self._last_error_code = ""
         self._last_error_hint = ""
-        self._request_times: deque = deque(maxlen=20)
-        self._max_requests_per_sec = 8
-        self._timeout = 15
+        self._request_times: deque = deque(maxlen=80)
+        self._max_requests_per_sec = 40
+        self._ep_request_times: Dict[str, deque] = {}
+        self._max_ep_requests_per_sec = 8
+        self._lock = threading.RLock()
+        self._timeout = 12
         self._preferences_cache: Optional[Dict] = None
         self._preferences_ts = 0.0
         self._preferences_ttl = 300.0
+        self._acct_cache: Optional[Dict] = None
+        self._acct_cache_ts = 0.0
+        self._symbol_info_ts: Dict[str, float] = {}
+        self._symbol_info_ttl = 0.8
+        self._pos_cache: Optional[List[Dict]] = None
+        self._pos_cache_ts = 0.0
+        self._pos_cache_ttl = 0.8
+        self._rates_cache: Dict[tuple, Tuple[float, pd.DataFrame]] = {}
+        self._rates_cache_ttl = 2.0
+        self._owned_tickets: set = set()
+        self._last_open_fills: Dict[str, Dict] = {}
 
     def initialize(self, api_key: Optional[str] = None,
                    identifier: Optional[str] = None,
@@ -142,6 +173,11 @@ class CapitalClient:
                     self._last_order_error = ""
                     self._last_error_code = ""
                     self._last_error_hint = ""
+                    with self._lock:
+                        self._pos_cache_ts = 0.0
+                        self._acct_cache_ts = 0.0
+                        self._symbol_info_ts.clear()
+                        self._rates_cache.clear()
                     return True
                 self._record_login_error(r.status_code, r.text)
                 if r.status_code not in (429, 502, 503, 504):
@@ -211,6 +247,7 @@ class CapitalClient:
             return False
         if time.time() - self._last_activity > 280:
             try:
+                self._throttle("GET", f"{self.base_url}/api/v1/ping")
                 r = self._session.get(
                     f"{self.base_url}/api/v1/ping",
                     headers=self._auth_headers(),
@@ -219,59 +256,89 @@ class CapitalClient:
                 if r.status_code in (401, 403):
                     self._login()
                 elif r.status_code != 200:
-                    self.connected = False
                     return False
             except Exception:
-                self.connected = False
                 return False
         if self.connected:
             self._last_activity = time.time()
         return self.connected
 
-    def _throttle(self):
-        now = time.time()
-        while len(self._request_times) > 0 and now - self._request_times[0] > 1.0:
-            self._request_times.popleft()
-        if len(self._request_times) >= self._max_requests_per_sec:
-            sleep_for = 1.0 - (now - self._request_times[0])
-            if sleep_for > 0:
-                time.sleep(sleep_for)
-        self._request_times.append(time.time())
+    @staticmethod
+    def _endpoint_bucket(method: str, url: str) -> str:
+        path = urlsplit(url or "").path or ""
+        idx = path.find("/api/v1")
+        if idx >= 0:
+            path = path[idx + len("/api/v1"):]
+        parts = [p for p in path.split("/") if p]
+        if parts and parts[0] in ("positions", "confirms", "prices", "markets") and len(parts) > 1:
+            parts = parts[:1] + ["*"]
+        return f"{method.upper()}:" + "/" + "/".join(parts)
+
+    def _throttle(self, method: str = "GET", url: str = ""):
+        bucket = self._endpoint_bucket(method, url) if url else f"{method.upper()}:/session"
+        while True:
+            sleep_for = 0.0
+            now = time.time()
+            with self._lock:
+                while self._request_times and now - self._request_times[0] > 1.0:
+                    self._request_times.popleft()
+                ep_q = self._ep_request_times.get(bucket)
+                if ep_q is None:
+                    ep_q = deque()
+                    self._ep_request_times[bucket] = ep_q
+                while ep_q and now - ep_q[0] > 1.0:
+                    ep_q.popleft()
+                if len(ep_q) >= self._max_ep_requests_per_sec:
+                    sleep_for = max(sleep_for, 1.0 - (now - ep_q[0]) + 0.01)
+                if len(self._request_times) >= self._max_requests_per_sec:
+                    sleep_for = max(sleep_for, 1.0 - (now - self._request_times[0]) + 0.01)
+                if sleep_for <= 0:
+                    ep_q.append(now)
+                    self._request_times.append(now)
+                    return
+            time.sleep(min(max(sleep_for, 0.01), 1.0))
 
     def _request(self, method: str, url: str, **kwargs) -> Optional[requests.Response]:
-        self._throttle()
         kwargs.setdefault("timeout", self._timeout)
         for attempt in range(2):
+            self._throttle(method, url)
             try:
                 r = self._session.request(method, url, **kwargs)
-                # 429: rate limited — sleep Retry-After then retry once
                 if r.status_code == 429:
                     try:
-                        retry_after = int(r.headers.get("Retry-After", 5))
+                        retry_after = float(r.headers.get("Retry-After", 1.0) or 1.0)
                     except (ValueError, TypeError):
-                        retry_after = 5
-                    self._last_order_error = f"HTTP 429: rate limited, retrying after {retry_after}s"
-                    time.sleep(retry_after)
-                    self._throttle()
+                        retry_after = 1.0
+                    retry_after = min(max(retry_after, 0.2), 2.0)
+                    self._last_order_error = f"HTTP 429: rate limited (endpoint {self._endpoint_bucket(method, url)})"
+                    logger.warning("Rate limited on %s %s (attempt %d), backing off %.2fs", method, self._endpoint_bucket(method, url), attempt + 1, retry_after)
                     if attempt == 0:
+                        time.sleep(retry_after)
                         continue
                     return r
-                # 401: session expired — re-login and retry once
                 if r.status_code == 401 and attempt == 0:
                     self._last_order_error = "HTTP 401: unauthorized, re-authenticating"
                     if self._login():
                         kwargs["headers"] = self._auth_headers()
-                        self._throttle()
                         continue
                     self._last_order_error = "Re-authentication failed"
+                    return r
                 return r
-            except Exception:
+            except Exception as exc:
+                logger.warning("Capital API %s %s failed (attempt %d): %s", method, url, attempt + 1, exc)
                 if attempt == 0:
-                    time.sleep(1)
+                    time.sleep(0.2)
                     continue
-                raise
+                self._last_order_error = f"{type(exc).__name__}: {exc}"
+                return None
+        return None
 
     def shutdown(self):
+        with self._lock:
+            self._pos_cache_ts = 0.0
+            self._acct_cache_ts = 0.0
+            self._symbol_info_ts = 0.0
+            self._rates_cache.clear()
         if self.connected:
             try:
                 self._session.delete(
@@ -390,7 +457,10 @@ class CapitalClient:
         except (TypeError, ValueError):
             return 0.0
 
-    def get_account_info(self) -> Optional[Dict]:
+    def get_account_info(self, force_refresh: bool = False) -> Optional[Dict]:
+        now = time.time()
+        if not force_refresh and self._acct_cache is not None and now - self._acct_cache_ts < 1.0:
+            return dict(self._acct_cache)
         if not self._ensure_session():
             self._last_order_error = "session_not_connected"
             return None
@@ -398,36 +468,58 @@ class CapitalClient:
             r = self._request("GET", f"{self.base_url}/api/v1/accounts", headers=self._auth_headers())
             if r is not None and r.ok:
                 accounts = r.json().get("accounts", [])
-                for acct in accounts:
-                    if acct.get("preferred"):
-                        bal = acct.get("balance", {})
-                        raw_balance = float(bal.get("balance", 0))
-                        raw_profit = float(bal.get("profitLoss", 0))
-                        return {
-                            "account_number": acct.get("accountId", ""),
-                            "client_id": self.client_id,
-                            "current_account_id": self.current_account_id,
-                            "balance": raw_balance,
-                            "equity": raw_balance + raw_profit,
-                            "margin": 0,
-                            "free_margin": float(bal.get("available", 0)),
-                            "margin_level": 0,
-                            "leverage": self._max_account_leverage(),
-                            "leverages": (self.get_account_preferences() or {}).get("leverages", {}),
-                            "currency": acct.get("currency", "USD"),
-                            "profit": float(bal.get("profitLoss", 0)),
-                            "server": "Capital.com Demo" if self.demo else "Capital.com Live",
-                            "name": "Capital.com",
-                        }
-        except Exception:
-            pass
+                preferred = None
+                if self.current_account_id:
+                    for acct in accounts:
+                        if str(acct.get("accountId")) == str(self.current_account_id):
+                            preferred = acct
+                            break
+                if preferred is None:
+                    for acct in accounts:
+                        if acct.get("preferred"):
+                            preferred = acct
+                            break
+                if preferred is None and accounts:
+                    preferred = accounts[0]
+                if preferred is not None:
+                    bal = preferred.get("balance", {}) or {}
+                    raw_balance = float(bal.get("balance", 0) or 0)
+                    raw_profit = float(bal.get("profitLoss", 0) or 0)
+                    info = {
+                        "account_number": preferred.get("accountId", ""),
+                        "client_id": self.client_id,
+                        "current_account_id": self.current_account_id,
+                        "balance": raw_balance,
+                        "equity": raw_balance + raw_profit,
+                        "margin": 0,
+                        "free_margin": float(bal.get("available", 0) or 0),
+                        "margin_level": 0,
+                        "leverage": self._max_account_leverage(),
+                        "leverages": (self.get_account_preferences() or {}).get("leverages", {}),
+                        "currency": preferred.get("currency", "USD"),
+                        "profit": raw_profit,
+                        "server": "Capital.com Demo" if self.demo else "Capital.com Live",
+                        "name": "Capital.com",
+                    }
+                    with self._lock:
+                        self._acct_cache = dict(info)
+                        self._acct_cache_ts = time.time()
+                    return dict(info)
+        except Exception as exc:
+            logger.warning("get_account_info failed: %s", exc)
         return None
 
     def _resolve_epic(self, symbol: str) -> str:
-        return EPIC_MAP.get(symbol.upper(), symbol.upper())
+        return EPIC_MAP.get((symbol or "").upper(), (symbol or "").upper())
 
-    def get_symbol_info(self, symbol: str) -> Optional[Dict]:
+    def get_symbol_info(self, symbol: str, force_refresh: bool = False) -> Optional[Dict]:
         epic = self._resolve_epic(symbol)
+        now = time.time()
+        if not force_refresh:
+            cached = self._symbol_info_cache.get(epic)
+            ts = self._symbol_info_ts.get(epic, 0.0)
+            if cached is not None and now - ts < self._symbol_info_ttl:
+                return dict(cached)
         if not self._ensure_session():
             return None
         try:
@@ -447,7 +539,8 @@ class CapitalClient:
                     margin_rate = mf_raw / 100.0
                 else:
                     margin_rate = float(getattr(cfg, "SYMBOL_MARGIN_FACTOR", {}).get(symbol, mf_raw or 0.01))
-                return {
+                info = {
+                    "symbol": self._symbol_for_epic(epic) or symbol,
                     "name": inst.get("name", symbol),
                     "epic": epic,
                     "spread": max(0, float(snap.get("offer", 0) or 0) - float(snap.get("bid", 0) or 0)),
@@ -470,13 +563,23 @@ class CapitalClient:
                     "filling_mode": 0,
                     "trade_stops_level": 0,
                 }
-        except Exception:
-            pass
+                with self._lock:
+                    self._symbol_info_cache[epic] = dict(info)
+                    self._symbol_info_ts[epic] = time.time()
+                return info
+        except Exception as exc:
+            logger.warning("get_symbol_info(%s) failed: %s", symbol, exc)
         return None
 
     def get_rates(self, symbol: str, timeframe: int, count: int) -> Optional[pd.DataFrame]:
         epic = self._resolve_epic(symbol)
         resolution = TIMEFRAME_MAP.get(timeframe, "MINUTE")
+        key = (epic, resolution, int(count))
+        now = time.time()
+        with self._lock:
+            hit = self._rates_cache.get(key)
+            if hit is not None and now - hit[0] < self._rates_cache_ttl:
+                return hit[1].copy()
         if not self._ensure_session():
             return None
         try:
@@ -487,7 +590,14 @@ class CapitalClient:
                 prices = r.json().get("prices", [])
                 if not prices:
                     return None
-                return pd.DataFrame(self._parse_prices(prices))
+                df = pd.DataFrame(self._parse_prices(prices))
+                with self._lock:
+                    self._rates_cache[key] = (time.time(), df)
+                    if len(self._rates_cache) > 120:
+                        oldest = sorted(self._rates_cache, key=lambda k: self._rates_cache[k][0])[:20]
+                        for k in oldest:
+                            self._rates_cache.pop(k, None)
+                return df.copy()
         except Exception:
             pass
         return None
@@ -639,60 +749,164 @@ class CapitalClient:
             })
         return rows
 
-    def get_positions(self, magic: Optional[int] = None, symbol: Optional[str] = None) -> Optional[List[Dict]]:
+    @staticmethod
+    def _bare_ticket(ticket) -> str:
+        s = str(ticket if ticket is not None else "").strip()
+        if s.lower().startswith("p_"):
+            s = s[2:]
+        return s
+
+    def register_owned_tickets(self, tickets) -> None:
+        cleaned = set()
+        for t in tickets or []:
+            b = self._bare_ticket(t)
+            if b and b.lower() not in ("none", "null"):
+                cleaned.add(b)
+        if not cleaned:
+            return
+        with self._lock:
+            self._owned_tickets.update(cleaned)
+
+    def unregister_owned_tickets(self, tickets) -> None:
+        cleaned = {self._bare_ticket(t) for t in (tickets or []) if self._bare_ticket(t)}
+        if not cleaned:
+            return
+        with self._lock:
+            self._owned_tickets.difference_update(cleaned)
+
+    @staticmethod
+    def _parse_broker_dt(raw) -> Optional[datetime]:
+        if not raw:
+            return None
+        try:
+            if isinstance(raw, datetime):
+                dt = raw
+            else:
+                s = str(raw).strip()
+                if s.endswith("Z"):
+                    s = s[:-1] + "+00:00"
+                dt = datetime.fromisoformat(s)
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+            return dt
+        except Exception:
+            return None
+
+    def _symbol_for_epic(self, epic: str) -> str:
+        e = (epic or "").upper()
+        if e in EPIC_TO_SYMBOL:
+            return EPIC_TO_SYMBOL[e]
+        if e in EPIC_MAP and EPIC_MAP[e] == e:
+            return e
+        return e
+
+    def _matches_symbol(self, pos: Dict, symbol: Optional[str]) -> bool:
+        if not symbol:
+            return True
+        target_epic = self._resolve_epic(symbol)
+        return (pos.get("epic") == target_epic
+                or pos.get("_symbol_code") == str(symbol).upper()
+                or self._resolve_epic(str(pos.get("symbol") or "")) == target_epic)
+
+    def _positions_snapshot(self, force_refresh: bool = False) -> Optional[List[Dict]]:
+        now = time.time()
+        if not force_refresh:
+            with self._lock:
+                if self._pos_cache is not None and now - self._pos_cache_ts < self._pos_cache_ttl:
+                    return [dict(p) for p in self._pos_cache]
         if not self._ensure_session():
             return None
         try:
-            if symbol is not None:
-                filter_symbol = symbol
-                target_epic = self._resolve_epic(filter_symbol)
-            else:
-                target_epic = None  # return ALL positions
             r = self._request("GET", f"{self.base_url}/api/v1/positions", headers=self._auth_headers())
-            if r is not None and r.ok:
-                result = []
-                for pos_data in r.json().get("positions", []):
-                    p = pos_data.get("position", {})
-                    mkt = pos_data.get("market", {})
-                    epic = mkt.get("epic", "")
-                    if target_epic is not None and epic != target_epic:
-                        continue
-                    if magic is not None:
-                        ref = p.get("reference", "") or p.get("dealReference", "")
-                        if str(magic) not in ref:
-                            continue
-                    deal_id = p.get("dealId", "")
-                    comment = p.get("reference", "") or p.get("dealReference", "")
-                    result.append({
-                        "ticket": deal_id,
-                        "symbol": mkt.get("instrumentName", epic),
-                        "epic": epic,
-                        "type": "BUY" if p.get("direction") == "BUY" else "SELL",
-                        "volume": float(p.get("size", 0)),
-                        "price_open": float(p.get("level", 0)),
-                        "price_current": float(mkt.get("bid") or p.get("level", 0)),
-                        "sl": float(p.get("stopLevel", 0)) if p.get("stopLevel") else 0.0,
-                        "tp": float(p.get("profitLevel", 0)) if p.get("profitLevel") else 0.0,
-                        "profit": float(p.get("upl") or 0),
-                        "swap": 0,
-                        "magic": magic or 0,
-                        "comment": comment,
-                        "time": datetime.fromisoformat(p.get("createdDateUTC", "").replace("Z", "+00:00")) if p.get("createdDateUTC") else datetime.now(),
-                    })
-                if magic is not None:
-                    self._update_position_pnl_cache(result)
-                return result
+        except Exception as exc:
+            logger.warning("get_positions request error: %s", exc)
+            return None
+        if r is None or not r.ok:
+            logger.warning("get_positions failed: status=%s", getattr(r, "status_code", None))
+            return None
+        try:
+            payload = r.json() or {}
         except Exception:
-            pass
-        return None
+            return None
+        parsed: List[Dict] = []
+        for pos_data in payload.get("positions", []) or []:
+            p = pos_data.get("position", {}) or {}
+            mkt = pos_data.get("market", {}) or {}
+            epic = mkt.get("epic", "")
+            deal_id = str(p.get("dealId") or "")
+            if not deal_id:
+                continue
+            sym_code = self._symbol_for_epic(epic)
+            direction = "BUY" if str(p.get("direction", "")).upper() == "BUY" else "SELL"
+            level = float(p.get("level", 0) or 0)
+            bid = mkt.get("bid")
+            offer = mkt.get("offer")
+            cur_raw = (offer if offer is not None else bid) if direction == "SELL" else (bid if bid is not None else offer)
+            cur = float(cur_raw) if cur_raw is not None else level
+            upl = float(p.get("upl") or 0)
+            created_dt = (self._parse_broker_dt(p.get("createdDateUTC"))
+                          or self._parse_broker_dt(p.get("createdDate"))
+                          or datetime.utcnow())
+            parsed.append({
+                "ticket": deal_id,
+                "deal_id": deal_id,
+                "symbol": sym_code,
+                "_symbol_code": sym_code,
+                "epic": epic,
+                "instrument_name": mkt.get("instrumentName", ""),
+                "type": direction,
+                "direction": direction,
+                "volume": float(p.get("size", 0) or 0),
+                "price_open": level,
+                "price_current": cur,
+                "sl": float(p.get("stopLevel", 0)) if p.get("stopLevel") else 0.0,
+                "tp": float(p.get("profitLevel", 0)) if p.get("profitLevel") else 0.0,
+                "profit": upl,
+                "swap": 0.0,
+                "magic": getattr(cfg, "MAGIC_NUMBER", 0),
+                "comment": str(p.get("reference") or ""),
+                "time": created_dt,
+            })
+        with self._lock:
+            self._pos_cache = [dict(p) for p in parsed]
+            self._pos_cache_ts = time.time()
+        self._update_position_pnl_cache(parsed)
+        return parsed
+
+    def get_positions(self, magic: Optional[int] = None, symbol: Optional[str] = None,
+                      force_refresh: bool = False, owned_tickets=None) -> Optional[List[Dict]]:
+        snapshot = self._positions_snapshot(force_refresh=force_refresh)
+        if snapshot is None:
+            return None
+        result = [p for p in snapshot if self._matches_symbol(p, symbol)]
+        if magic is not None:
+            with self._lock:
+                owned_bare = set(self._owned_tickets)
+            for t in owned_tickets or ():
+                b = self._bare_ticket(t)
+                if b:
+                    owned_bare.add(b)
+            magic_str = str(int(magic)) if str(magic).lstrip("-").isdigit() else str(magic)
+            filtered = []
+            for p in result:
+                bare = self._bare_ticket(p.get("ticket"))
+                if bare and bare in owned_bare:
+                    filtered.append(p)
+                    continue
+                ref = str(p.get("comment") or "").strip()
+                if ref and not ref.lower().startswith(("p_", "o_")) and (ref == magic_str or ref.startswith(magic_str + ":")):
+                    filtered.append(p)
+            result = filtered
+        return [dict(p) for p in result]
 
     def _update_position_pnl_cache(self, positions: List[Dict]):
-        current = {str(p["ticket"]): float(p.get("profit", 0.0)) for p in positions}
-        for ticket, last_pnl in list(self._last_position_pnl.items()):
-            if ticket not in current:
-                self._realized_daily_pnl += last_pnl
-                del self._last_position_pnl[ticket]
-        self._last_position_pnl.update(current)
+        with self._lock:
+            current = {str(p["ticket"]): float(p.get("profit", 0.0)) for p in positions}
+            for ticket, last_pnl in list(self._last_position_pnl.items()):
+                if ticket not in current:
+                    self._realized_daily_pnl += last_pnl
+                    del self._last_position_pnl[ticket]
+            self._last_position_pnl.update(current)
 
     def get_history_deals(self, from_dt: datetime, to_dt: datetime,
                           magic: Optional[int] = None) -> List[Dict]:
@@ -838,12 +1052,71 @@ class CapitalClient:
                                    headers=self._auth_headers(), json=body)
             if r is not None and r.ok:
                 self._last_order_error = ""
-                await asyncio.sleep(0.5)
                 return r.json()
             self._last_order_error = f"HTTP {r.status_code}: {r.text[:500]}" if r is not None else "Request returned None"
         except Exception as exc:
             self._last_order_error = f"{type(exc).__name__}: {exc}"
         return None
+
+    def _get_confirm(self, deal_ref: str) -> Optional[Dict]:
+        if not deal_ref:
+            return None
+        try:
+            r = self._request("GET", f"{self.base_url}/api/v1/confirms/{deal_ref}", headers=self._auth_headers())
+            if r is not None and r.ok:
+                data = r.json()
+                if isinstance(data, dict) and "errorCode" not in data:
+                    return data
+        except Exception:
+            pass
+        return None
+
+    def _extract_open_tickets_from_confirm(self, confirm: Dict, symbol: str, existing_bare: set) -> List[str]:
+        tickets: List[str] = []
+        for ad in confirm.get("affectedDeals") or []:
+            if not isinstance(ad, dict):
+                continue
+            st = str(ad.get("status") or "OPENED").upper()
+            did = str(ad.get("dealId") or "").strip()
+            if did and st in ("OPENED", "OPEN"):
+                b = self._bare_ticket(did)
+                if b and b not in tickets:
+                    tickets.append(b)
+        top_deal = str(confirm.get("dealId") or "").strip()
+        if not tickets and top_deal and not top_deal.lower().startswith("o_"):
+            b = self._bare_ticket(top_deal)
+            if b and b not in tickets:
+                tickets.append(b)
+        if tickets:
+            fresh = self.get_positions(symbol=symbol, force_refresh=True)
+            if fresh is not None:
+                live_bare = {self._bare_ticket(p.get("ticket")) for p in fresh}
+                confirmed_live = [t for t in tickets if t in live_bare]
+                if confirmed_live:
+                    return confirmed_live
+            return tickets
+        # Narrow fallback: only brand-new positions on this epic absent from the
+        # pre-POST snapshot AND matching the confirmed fill level — never adopt a
+        # pre-existing manual/other-bot position.
+        fresh = self.get_positions(symbol=symbol, force_refresh=True)
+        if not fresh:
+            return []
+        level = float(confirm.get("level") or 0)
+        now_utc = datetime.utcnow()
+        for p in fresh:
+            b = self._bare_ticket(p.get("ticket"))
+            if not b or b in existing_bare or b in tickets:
+                continue
+            pt = p.get("time")
+            if isinstance(pt, datetime):
+                age_s = (now_utc - (pt.replace(tzinfo=None) if pt.tzinfo else pt)).total_seconds()
+                if age_s > 120 or age_s < -60:
+                    continue
+            p_open = float(p.get("price_open") or 0)
+            if level > 0 and p_open > 0 and abs(p_open - level) > max(0.003 * level, 0.5):
+                continue
+            tickets.append(b)
+        return tickets
 
     async def open_position(self, symbol: str, direction: str, volume: float,
                             price: Optional[float] = None,
@@ -854,7 +1127,8 @@ class CapitalClient:
                             slippage: int = 30) -> Optional[str]:
         epic = self._resolve_epic(symbol)
         reference = str(magic) + ":" + comment if comment else str(magic)
-        positions = self.get_positions(magic=magic, symbol=symbol) or []
+        magic_eff = magic if magic else getattr(cfg, "MAGIC_NUMBER", 0)
+        positions = self.get_positions(magic=magic_eff, symbol=symbol) or []
         for p in positions:
             p_epic = self._resolve_epic(p.get("epic") or p.get("symbol", ""))
             if p_epic != epic:
@@ -866,43 +1140,300 @@ class CapitalClient:
                     f"cannot open {direction.upper()}"
                 )
                 return None
-        existing_tickets = {str(p.get("ticket")) for p in positions if p.get("ticket")}
+        pre_all = self.get_positions(symbol=symbol, force_refresh=True)
+        if pre_all is None:
+            self._last_order_error = "Could not verify broker positions before entry"
+            return None
+        existing_bare = {self._bare_ticket(p.get("ticket")) for p in pre_all if p.get("ticket")}
         result = await self._open_position_raw(epic, direction, volume, stop_loss, take_profit, reference=reference)
         if result is None:
             return None
-        for _ in range(24):
-            await asyncio.sleep(0.5)
-            fresh = self.get_positions(symbol=symbol) or []
-            for p in fresh:
-                ticket = p.get("ticket")
-                if ticket and str(ticket) not in existing_tickets:
-                    return ticket
-        self._last_order_error = "Order submitted but position not confirmed"
+        deal_ref = str(result.get("dealReference") or "").strip()
+        if not deal_ref:
+            self._last_order_error = "Order response missing dealReference"
+            return None
+        deadline = time.monotonic() + 8.0
+        last_confirm: Optional[Dict] = None
+        while time.monotonic() < deadline:
+            confirm = self._get_confirm(deal_ref)
+            if confirm is not None:
+                last_confirm = confirm
+                ds = str(confirm.get("dealStatus") or "").upper()
+                st = str(confirm.get("status") or "").upper()
+                if ds == "REJECTED" or st in ("REJECTED", "CANCELLED"):
+                    reason = confirm.get("reason") or confirm.get("errorCode") or str(confirm)[:200]
+                    self._last_order_error = f"Order rejected: {reason}"
+                    logger.warning("Open position rejected for %s: %s", symbol, reason)
+                    return None
+                if ds == "ACCEPTED" or st in ("OPEN", "OPENED"):
+                    tickets = self._extract_open_tickets_from_confirm(confirm, symbol, existing_bare)
+                    if tickets:
+                        self.register_owned_tickets(tickets)
+                        with self._lock:
+                            self._pos_cache_ts = 0.0
+                            for t in tickets:
+                                self._last_open_fills[t] = {
+                                    "level": float(confirm.get("level") or 0),
+                                    "time": datetime.utcnow().isoformat(),
+                                    "confirm": confirm,
+                                }
+                        return str(tickets[0])
+            await asyncio.sleep(0.25)
+        self._last_order_error = f"Order submitted but position not confirmed (dealReference={deal_ref})"
+        logger.warning("Open confirm timed out for %s ref=%s last=%s", symbol, deal_ref, last_confirm)
+        return None
+
+    def _position_still_open(self, ticket: str) -> Optional[bool]:
+        snapshot = self.get_positions(symbol=None, force_refresh=True)
+        if snapshot is None:
+            return None
+        bare = self._bare_ticket(ticket)
+        return any(self._bare_ticket(p.get("ticket")) == bare for p in snapshot)
+
+    def close_position_detailed(self, ticket) -> Optional[Dict]:
+        if isinstance(ticket, dict):
+            raw_t = ticket.get("ticket") or ticket.get("deal_id") or ticket.get("dealId")
+        else:
+            raw_t = ticket
+        ticket_str = self._bare_ticket(raw_t)
+        if not ticket_str:
+            return None
+        if not self._ensure_session():
+            return None
+        try:
+            r = self._request("DELETE", f"{self.base_url}/api/v1/positions/{ticket_str}",
+                                     headers=self._auth_headers())
+        except Exception as exc:
+            self._last_order_error = f"{type(exc).__name__}: {exc}"
+            return None
+        now_iso = datetime.utcnow().isoformat()
+        if r is None or not r.ok:
+            still_open = self._position_still_open(ticket_str)
+            if still_open is False:
+                with self._lock:
+                    self._pos_cache_ts = 0.0
+                return {
+                    "ticket": ticket_str,
+                    "price_exit": 0.0,
+                    "profit": None,
+                    "closed_at": now_iso,
+                    "broker_confirmed": False,
+                    "exit_confirmed": True,
+                    "close_reason_hint": "external_close",
+                }
+            self._last_order_error = f"HTTP {r.status_code}: {r.text[:300]}" if r is not None else "Close request returned None"
+            logger.warning("Close DELETE failed for %s: %s", ticket_str, self._last_order_error)
+            return None
+        try:
+            deal_ref = str((r.json() or {}).get("dealReference") or "").strip()
+        except Exception:
+            deal_ref = ""
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and deal_ref:
+            confirm = self._get_confirm(deal_ref)
+            if confirm is not None:
+                ds = str(confirm.get("dealStatus") or "").upper()
+                st = str(confirm.get("status") or "").upper()
+                if ds == "REJECTED" or st == "REJECTED":
+                    reason = confirm.get("reason") or confirm.get("errorCode") or str(confirm)[:200]
+                    self._last_order_error = f"Close rejected: {reason}"
+                    logger.warning("Close rejected for %s: %s", ticket_str, reason)
+                    return None
+                if ds == "ACCEPTED" and st != "OPEN":
+                    level = float(confirm["level"]) if confirm.get("level") is not None else 0.0
+                    profit = float(confirm["profit"]) if confirm.get("profit") is not None else None
+                    dt_closed = self._parse_broker_dt(confirm.get("date")) or datetime.utcnow()
+                    with self._lock:
+                        self._pos_cache_ts = 0.0
+                    out = {
+                        "ticket": ticket_str,
+                        "price_exit": level,
+                        "price_close": level,
+                        "profit": profit,
+                        "closed_at": dt_closed.isoformat(),
+                        "broker_confirmed": True,
+                        "exit_confirmed": True,
+                        "close_reason_hint": str(confirm.get("reason") or ""),
+                        "deal_reference": deal_ref,
+                    }
+                    if profit is not None:
+                        out["realized_profit"] = profit
+                    return out
+            time.sleep(0.25)
+        # Confirm never arrived — only trust closure if broker positions prove the ticket is gone.
+        still_open = self._position_still_open(ticket_str)
+        if still_open is False:
+            with self._lock:
+                self._pos_cache_ts = 0.0
+            return {
+                "ticket": ticket_str,
+                "price_exit": 0.0,
+                "profit": None,
+                "closed_at": datetime.utcnow().isoformat(),
+                "broker_confirmed": False,
+                "exit_confirmed": True,
+                "close_reason_hint": "closed_verified_absent",
+            }
+        self._last_order_error = f"Close not confirmed within timeout for {ticket_str}"
         return None
 
     def close_position(self, ticket) -> bool:
-        ticket_str = str(ticket)
-        if isinstance(ticket, str):
-            deal_id = ticket
-        else:
-            found = False
-            for sym in getattr(cfg, 'SYMBOLS', [cfg.SYMBOL]):
-                positions = self.get_positions(symbol=sym) or []
-                pos = next((p for p in positions if str(p.get("ticket", "")) == ticket_str), None)
-                if pos is not None:
-                    deal_id = pos["ticket"]
-                    found = True
-                    break
-            if not found:
-                return False
+        return self.close_position_detailed(ticket) is not None
+
+    def get_closed_trade_from_broker(self, ticket, symbol: Optional[str] = None,
+                                     since_iso: Optional[str] = None,
+                                     entry_price: Optional[float] = None,
+                                     direction: Optional[str] = None) -> Optional[Dict]:
+        """Read-only broker reconciliation for a closed position dealId.
+
+        Uses /history/activity (detailed) for exit price/time/reason and
+        /history/transactions (TRADE) for exact realized PnL when available.
+        """
         if not self._ensure_session():
-            return False
-        try:
-            r = self._request("DELETE", f"{self.base_url}/api/v1/positions/{deal_id}",
-                                     headers=self._auth_headers())
-            return r is not None and r.ok
-        except Exception:
-            return False
+            return None
+        bare = self._bare_ticket(ticket)
+        if not bare:
+            return None
+        now_dt = datetime.utcnow() + timedelta(seconds=5)
+        opened_dt = self._parse_broker_dt(since_iso)
+        start_dt = (opened_dt - timedelta(minutes=30)) if opened_dt else (now_dt - timedelta(hours=23))
+        if start_dt < now_dt - timedelta(days=5):
+            start_dt = now_dt - timedelta(days=5)
+        chunks = []
+        cur_start = start_dt
+        while cur_start < now_dt and len(chunks) < 6:
+            cur_end = min(cur_start + timedelta(hours=23, minutes=30), now_dt)
+            chunks.append((cur_start, cur_end))
+            cur_start = cur_end
+        chunks.reverse()  # most recent window first
+        dir_hint = str(direction or "").upper()
+        dir_sign = 1 if dir_hint == "BUY" else (-1 if dir_hint == "SELL" else 0)
+        for cs, ce in chunks:
+            params = {
+                "from": cs.strftime("%Y-%m-%dT%H:%M:%S"),
+                "to": ce.strftime("%Y-%m-%dT%H:%M:%S"),
+                "detailed": "true",
+                "dealId": bare,
+            }
+            try:
+                r = self._request("GET", f"{self.base_url}/api/v1/history/activity",
+                                  params=params, headers=self._auth_headers())
+            except Exception:
+                r = None
+            if r is None or not r.ok:
+                continue
+            try:
+                activities = (r.json() or {}).get("activities", []) or []
+            except Exception:
+                continue
+            candidates = []
+            for act in activities:
+                if not isinstance(act, dict):
+                    continue
+                if str(act.get("type") or "") != "POSITION" or str(act.get("status") or "") != "ACCEPTED":
+                    continue
+                act_bare = self._bare_ticket(act.get("dealId"))
+                details = act.get("details") if isinstance(act.get("details"), dict) else {}
+                ref = str(details.get("dealReference") or "")
+                ref_bare = self._bare_ticket(ref) if ref else ""
+                if act_bare != bare and ref_bare != bare:
+                    continue
+                try:
+                    lvl = float(details.get("level") or 0)
+                except (TypeError, ValueError):
+                    lvl = 0.0
+                if lvl <= 0:
+                    continue
+                src = str(act.get("source") or "").upper()
+                det_dir = str(details.get("direction") or "").upper()
+                is_close = src in ("TP", "SL", "CLOSE_OUT", "STOP_OUT", "TRAILING_STOP", "SYSTEM_CLOSE")
+                if not is_close and dir_hint in ("BUY", "SELL") and det_dir in ("BUY", "SELL") and det_dir != dir_hint:
+                    is_close = True
+                if not is_close:
+                    continue
+                dt_act = self._parse_broker_dt(act.get("dateUTC") or act.get("date")) or datetime.utcnow()
+                candidates.append((dt_act, src, det_dir, lvl, details, act))
+            if not candidates:
+                continue
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            dt_close, src, det_dir, exit_px, details, act = candidates[0]
+            closed_iso = dt_close.isoformat()
+            reason_map = {
+                "TP": "take_profit", "SL": "stop_loss", "CLOSE_OUT": "close_out",
+                "STOP_OUT": "stop_out", "TRAILING_STOP": "trail",
+            }
+            close_reason = reason_map.get(src, "closed")
+            profit_val = None
+            if details.get("profit") is not None:
+                try:
+                    profit_val = round(float(details.get("profit")), 2)
+                except (TypeError, ValueError):
+                    profit_val = None
+            if profit_val is None:
+                tx_from = max(start_dt, dt_close - timedelta(minutes=15))
+                tx_to = min(now_dt, dt_close + timedelta(minutes=60))
+                try:
+                    tr = self._request("GET", f"{self.base_url}/api/v1/history/transactions",
+                                       params={"from": tx_from.strftime("%Y-%m-%dT%H:%M:%S"),
+                                               "to": tx_to.strftime("%Y-%m-%dT%H:%M:%S"),
+                                               "type": "TRADE"},
+                                       headers=self._auth_headers())
+                except Exception:
+                    tr = None
+                if tr is not None and tr.ok:
+                    try:
+                        txs = (tr.json() or {}).get("transactions", []) or []
+                    except Exception:
+                        txs = []
+                    matches = []
+                    for tx in txs:
+                        if not isinstance(tx, dict):
+                            continue
+                        if str(tx.get("transactionType") or "") != "TRADE":
+                            continue
+                        note = str(tx.get("note") or "").lower()
+                        if note and "close" not in note:
+                            continue
+                        tx_ref = str(tx.get("reference") or "").strip()
+                        tx_deal = self._bare_ticket(tx.get("dealId")) if tx.get("dealId") else ""
+                        ref_match = (
+                            tx_deal == bare
+                            or tx_ref == bare
+                            or tx_ref == f"p_{bare}"
+                            or (tx_ref and tx_ref.lower().endswith(bare.lower()) and not tx_ref.lower().startswith("o_"))
+                        )
+                        if ref_match:
+                            matches.append(tx)
+                    if matches:
+                        total = 0.0
+                        counted = 0
+                        for tx in matches:
+                            try:
+                                sv = float(str(tx.get("size")).replace(",", ""))
+                            except (TypeError, ValueError):
+                                continue
+                            if dir_sign != 0 and entry_price:
+                                try:
+                                    ep = float(entry_price)
+                                    pnl_sign = 1 if (exit_px - ep) * dir_sign >= 0 else -1
+                                    sv = pnl_sign * abs(sv)
+                                except (TypeError, ValueError):
+                                    pass
+                            total += sv
+                            counted += 1
+                        if counted > 0:
+                            profit_val = round(total, 2)
+            return {
+                "ticket": bare,
+                "exit_price": exit_px,
+                "closed_at": closed_iso,
+                "close_reason": close_reason,
+                "source": src,
+                "direction": det_dir,
+                "profit": profit_val,
+                "exit_confirmed": True,
+            }
+        return None
 
     def get_tick(self, symbol: str) -> Optional[Dict]:
         info = self.get_symbol_info(symbol)

@@ -362,10 +362,11 @@ async def restore_watchdog_loop():
                 seen = set()
                 for acct in accounts:
                     ident = str(acct.get("identifier") or "").strip().lower()
-                    if not ident or ident in seen:
+                    bkey = account_key(ident, bool(acct.get("demo", True)))
+                    if not ident or bkey in seen:
                         continue
-                    seen.add(ident)
-                    if bot_pool.is_running(account_key(ident, bool(acct.get("demo", True)))):
+                    seen.add(bkey)
+                    if bot_pool.is_running(bkey):
                         continue
                     bot.logger.info(f"Watchdog: restoring inactive bot for {ident}")
                     _fire_task(

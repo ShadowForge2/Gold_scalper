@@ -1,8 +1,11 @@
 import asyncio
+import logging
 import os
 import re
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from databases import Database
+
+logger = logging.getLogger(__name__)
 
 SQLITE_URL = "sqlite+aiosqlite:///./gold_scalper.db"
 
@@ -161,7 +164,27 @@ class PgDatabase:
 
 database = Database(SQLITE_URL)
 
-_db_lock = asyncio.Lock()
+_db_lock = None
+_db_locks = {}
+
+
+def _get_db_lock():
+    global _db_lock
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        if _db_lock is None:
+            _db_lock = asyncio.Lock()
+        return _db_lock
+    lk = _db_locks.get(loop)
+    if lk is None:
+        lk = asyncio.Lock()
+        _db_locks[loop] = lk
+    if _db_lock is None:
+        _db_lock = lk
+    return lk
+
+
 _LOCKED_MARKERS = (
     "already acquired",
     "database is locked",
@@ -217,12 +240,14 @@ async def _serialized(coro_factory):
     last_exc = None
     for attempt in (1, 2):
         acquired = False
+        lk = None
         try:
             if _uses_pg():
                 if not getattr(database, "is_connected", False):
                     await asyncio.wait_for(database.connect(), timeout=15)
                 return await asyncio.wait_for(coro_factory(), timeout=DB_TIMEOUT)
-            await asyncio.wait_for(_db_lock.acquire(), timeout=DB_TIMEOUT)
+            lk = _get_db_lock()
+            await asyncio.wait_for(lk.acquire(), timeout=DB_TIMEOUT)
             acquired = True
             return await asyncio.wait_for(coro_factory(), timeout=DB_TIMEOUT)
         except BaseException as e:
@@ -253,8 +278,8 @@ async def _serialized(coro_factory):
                 except Exception:
                     pass
         finally:
-            if acquired:
-                _db_lock.release()
+            if acquired and lk is not None:
+                lk.release()
         await asyncio.sleep(0.2)
     if last_exc:
         raise last_exc
@@ -445,7 +470,21 @@ CREATE INDEX IF NOT EXISTS idx_email_log_lookup
 ON email_log (identifier, email_type, sent_at)
 """
 
-ALL_TABLES = [CREATE_DEVICES, CREATE_ACCOUNTS, CREATE_SUBSCRIPTIONS, CREATE_PERIODS, CREATE_PENDING_ORDERS, CREATE_PROCESSED_PAYMENTS, CREATE_TRIAL_TRADE_DAYS, CREATE_TRADE_HISTORY, CREATE_EQUITY_SNAPSHOTS, CREATE_EMAIL_PREFS, CREATE_EMAIL_LOG]
+CREATE_BOT_OPEN_POSITIONS = """
+CREATE TABLE IF NOT EXISTS bot_open_positions (
+    identifier TEXT NOT NULL,
+    ticket TEXT NOT NULL,
+    symbol TEXT,
+    direction TEXT,
+    volume REAL,
+    entry_price REAL,
+    opened_at TEXT,
+    updated_at TEXT,
+    PRIMARY KEY (identifier, ticket)
+)
+"""
+
+ALL_TABLES = [CREATE_DEVICES, CREATE_ACCOUNTS, CREATE_SUBSCRIPTIONS, CREATE_PERIODS, CREATE_PENDING_ORDERS, CREATE_PROCESSED_PAYMENTS, CREATE_TRIAL_TRADE_DAYS, CREATE_TRADE_HISTORY, CREATE_EQUITY_SNAPSHOTS, CREATE_EMAIL_PREFS, CREATE_EMAIL_LOG, CREATE_BOT_OPEN_POSITIONS]
 ALL_TABLES_SQLITE = [*ALL_TABLES, CREATE_NOTIFICATIONS_SQLITE, CREATE_FCM_TOKENS, CREATE_EMAIL_LOG_INDEX]
 ALL_TABLES_PG = [*ALL_TABLES, CREATE_NOTIFICATIONS_PG, CREATE_FCM_TOKENS, CREATE_EMAIL_LOG_INDEX]
 
@@ -520,7 +559,10 @@ async def _try_sqlite() -> bool:
             except Exception:
                 pass
         return True
-    except Exception:
+    except Exception as exc:
+        global LAST_DB_ERROR
+        LAST_DB_ERROR = _redact_db_error(exc)
+        logger.warning("SQLite init failed: %s", LAST_DB_ERROR)
         return False
 
 
@@ -533,32 +575,34 @@ async def init_db():
         db = _make_database(_env_url)
         await asyncio.wait_for(db.connect(), timeout=15)
         database = db
-        existing = await db.fetch_val("SELECT to_regclass('public.accounts')")
-        if existing is None:
-            for sql in ALL_TABLES_PG:
-                await db.execute(sql)
-            for col_sql in (
-                "ALTER TABLE accounts ADD COLUMN active INTEGER NOT NULL DEFAULT 0",
-                "ALTER TABLE accounts ADD COLUMN account_id TEXT",
-                "ALTER TABLE accounts ADD COLUMN client_id TEXT",
-                "ALTER TABLE monthly_periods ADD COLUMN net_deposits REAL DEFAULT 0.0",
-                "CREATE INDEX IF NOT EXISTS idx_accounts_client_id ON accounts(client_id)",
-                "CREATE INDEX IF NOT EXISTS idx_trial_trade_days_ident ON trial_trade_days(identifier)",
-                "CREATE INDEX IF NOT EXISTS idx_trade_history_ident_closed ON trade_history(identifier, closed_at)",
-                "CREATE INDEX IF NOT EXISTS idx_equity_snapshots_ident_ts ON equity_snapshots(identifier, ts)",
-                "ALTER PUBLICATION supabase_realtime ADD TABLE notifications",
-                "ALTER TABLE notifications ENABLE ROW LEVEL SECURITY",
-                """DO $$ BEGIN
-                    CREATE POLICY IF NOT EXISTS "anon_read_notifications"
-                    ON notifications FOR SELECT
-                    USING (true);
-                EXCEPTION WHEN duplicate_object THEN NULL;
-                END $$;""",
-            ):
-                try:
-                    await db.execute(col_sql)
-                except Exception:
-                    pass
+        for sql in ALL_TABLES_PG:
+            try:
+                await asyncio.wait_for(db.execute(sql), timeout=DB_TIMEOUT)
+            except Exception as exc:
+                logger.warning("PG table DDL failed (%s): %s", sql.strip().splitlines()[0] if sql.strip() else "?", _redact_db_error(exc))
+        for col_sql in (
+            "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS active INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS account_id TEXT",
+            "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS client_id TEXT",
+            "ALTER TABLE monthly_periods ADD COLUMN IF NOT EXISTS net_deposits REAL DEFAULT 0.0",
+            "CREATE INDEX IF NOT EXISTS idx_accounts_client_id ON accounts(client_id)",
+            "CREATE INDEX IF NOT EXISTS idx_trial_trade_days_ident ON trial_trade_days(identifier)",
+            "CREATE INDEX IF NOT EXISTS idx_trade_history_ident_closed ON trade_history(identifier, closed_at)",
+            "CREATE INDEX IF NOT EXISTS idx_equity_snapshots_ident_ts ON equity_snapshots(identifier, ts)",
+            "CREATE INDEX IF NOT EXISTS idx_bot_open_pos_ident ON bot_open_positions(identifier)",
+            "ALTER PUBLICATION supabase_realtime ADD TABLE notifications",
+            "ALTER TABLE notifications ENABLE ROW LEVEL SECURITY",
+            """DO $$ BEGIN
+                CREATE POLICY IF NOT EXISTS "anon_read_notifications"
+                ON notifications FOR SELECT
+                USING (true);
+            EXCEPTION WHEN duplicate_object THEN NULL;
+            END $$;""",
+        ):
+            try:
+                await asyncio.wait_for(db.execute(col_sql), timeout=DB_TIMEOUT)
+            except Exception as exc:
+                logger.warning("PG migration/DDL step skipped: %s", _redact_db_error(exc))
         return
     if os.getenv("RENDER") and not _env_url:
         LAST_DB_ERROR = "DATABASE_URL is missing on Render"
@@ -599,6 +643,7 @@ async def init_db():
         "CREATE INDEX IF NOT EXISTS idx_trial_trade_days_ident ON trial_trade_days(identifier)",
         "CREATE INDEX IF NOT EXISTS idx_trade_history_ident_closed ON trade_history(identifier, closed_at)",
         "CREATE INDEX IF NOT EXISTS idx_equity_snapshots_ident_ts ON equity_snapshots(identifier, ts)",
+        "CREATE INDEX IF NOT EXISTS idx_bot_open_pos_ident ON bot_open_positions(identifier)",
     ]:
         try:
             await database.execute(_sql)
