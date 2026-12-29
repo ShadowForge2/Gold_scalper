@@ -332,7 +332,7 @@ CLID_FOLLOW_TRAIL_PARAMS = {
         "direction_mode": "clid_ft",
         "sl_r": _env_float("CLID_FOLLOW_TRAIL_SL_R_US30", 0.8),
         "trail_r": _env_float("CLID_FOLLOW_TRAIL_TRAIL_R_US30", 0.3),
-        "max_hold_bars": _env_int("CLID_FOLLOW_TRAIL_MAX_HOLD_US30", 24),
+        "max_hold_bars": _env_int("CLID_FOLLOW_TRAIL_MAX_HOLD_US30", 0),
         "cadence_min": _env_int("CLID_FOLLOW_TRAIL_CADENCE_US30", 30),
         "cadence_offset_min": _env_int("CLID_FOLLOW_TRAIL_OFFSET_US30", 5),
         "session": (
@@ -347,7 +347,7 @@ CLID_FOLLOW_TRAIL_PARAMS = {
         "direction_mode": "mom6",
         "sl_r": _env_float("CLID_FOLLOW_TRAIL_SL_R_US100", 2.0),
         "trail_r": _env_float("CLID_FOLLOW_TRAIL_TRAIL_R_US100", 0.3),
-        "max_hold_bars": _env_int("CLID_FOLLOW_TRAIL_MAX_HOLD_US100", 24),
+        "max_hold_bars": _env_int("CLID_FOLLOW_TRAIL_MAX_HOLD_US100", 0),
         "cadence_min": _env_int("CLID_FOLLOW_TRAIL_CADENCE_US100", 30),
         "cadence_offset_min": _env_int("CLID_FOLLOW_TRAIL_OFFSET_US100", 5),
         "session": (
@@ -364,7 +364,7 @@ CLID_FOLLOW_TRAIL_PARAMS = {
         "direction_mode": "mom6",
         "sl_r": _env_float("CLID_FOLLOW_TRAIL_SL_R_US500", 4.0),
         "trail_r": _env_float("CLID_FOLLOW_TRAIL_TRAIL_R_US500", 0.2),
-        "max_hold_bars": _env_int("CLID_FOLLOW_TRAIL_MAX_HOLD_US500", 48),
+        "max_hold_bars": _env_int("CLID_FOLLOW_TRAIL_MAX_HOLD_US500", 0),
         "cadence_min": _env_int("CLID_FOLLOW_TRAIL_CADENCE_US500", 30),
         "cadence_offset_min": _env_int("CLID_FOLLOW_TRAIL_OFFSET_US500", 5),
         "session": (

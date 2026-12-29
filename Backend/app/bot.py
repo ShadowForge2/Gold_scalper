@@ -131,7 +131,7 @@ class Bot:
                         logger=self.logger,
                         sl_r=float(cp.get("sl_r", 0.8)),
                         trail_r=float(cp.get("trail_r", 0.3)),
-                        max_hold_bars=int(cp.get("max_hold_bars", 24)),
+                        max_hold_bars=int(cp.get("max_hold_bars", 0)),
                         cadence_min=int(cp.get("cadence_min", 30)),
                         cadence_offset_min=int(cp.get("cadence_offset_min", 5)),
                         session=tuple(cp.get("session", (13, 21))),

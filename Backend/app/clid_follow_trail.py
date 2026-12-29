@@ -9,7 +9,7 @@ _CONF_ORDER = {"low": 0, "moderate": 1, "high": 2}
 
 class ClidFollowTrail:
     def __init__(self, symbol, logger, sl_r=0.8, trail_r=0.3,
-                 max_hold_bars=24, cadence_min=30, cadence_offset_min=5,
+                 max_hold_bars=0, cadence_min=30, cadence_offset_min=5,
                  session=(13, 21), min_conf="moderate", round_trip_price=2.0,
                  atr_period=14, direction_mode="clid_ft", mom_bars=6,
                  mom_th=0.25):
@@ -185,7 +185,9 @@ class ClidFollowTrail:
         cutoff = pd.Timestamp(datetime.utcfromtimestamp(now_ts)).floor("5min") - pd.Timedelta(minutes=5)
         idx = self._m5.index
         lo = int(idx.searchsorted(pd.Timestamp(self._entry_bar), side="right"))
-        hi = min(int(idx.searchsorted(cutoff, side="right")), lo + self.max_hold_bars)
+        hi = int(idx.searchsorted(cutoff, side="right"))
+        if self.max_hold_bars > 0:
+            hi = min(hi, lo + self.max_hold_bars)
         if hi <= lo:
             return
         vals = self._m5.iloc[lo:hi][["high", "low", "close"]].to_numpy(dtype=float)
@@ -209,7 +211,7 @@ class ClidFollowTrail:
             self._stop_px = stop
             self._fav = fav
             self._hold = k
-            if k >= self.max_hold_bars:
+            if self.max_hold_bars > 0 and k >= self.max_hold_bars:
                 self._arm_exit("clid_max_hold", c)
                 return
 
